@@ -823,18 +823,14 @@ saveRDS(rhfs, file = "rhfs.rds")
 ```{r mice Multi-unit Imputations}
 rhfs.imputed <- rhfs
 
-# Insert below `rhfs.imputed <- rhfs` in the `mice Multi-unit Imputations` chunk.
-# Requires the already-run cleaning chunk and the mice, rpart, future,
-# furrr, and parallelly packages.
-# The uploaded 2024 cleaned PUF has 4,425 rows, 180 retained columns, and
-# 4,048 multi-unit rows. No single-unit cells are changed. The 61 assisted-
-# living/military LIMITED interviews did not receive the ordinary questionnaire;
-# their financial/rent-control questions are not comparable. They retain their
-# original codes. The 3,987 ordinary multi-unit interviews are modeled, even
-# when PROPANS=2 prevented answers to the 2023 income/expense block.
-# IMPORTANT: Results below are multiple completed data sets. Use ALL of them
-# for inference; rhfs.imputed at the end is only the first illustrative copy.
+# The 3,987 ordinary multi-unit interviews are deliberately modeled, even when
+# PROPANS=2 prevented answers to the 2023 income/expense block.
 
+# The 61 assisted- living/military LIMITED interviews did not receive the
+# ordinary questionnaire; their financial/rent-control questions are not
+# comparable. They retain their original codes.
+
+# Requires mice, rpart, future, furrr, and parallelly packages.
 if (!requireNamespace("mice", quietly = TRUE) ||
     !requireNamespace("rpart", quietly = TRUE) ||
     !requireNamespace("future", quietly = TRUE) ||
@@ -1229,7 +1225,6 @@ mi_profile_groups <- list(
                         mi_targets)
 )
 mi_profile_groups$rent <- setdiff(mi_profile_groups$rent, "RENT1499_R")
-mi_profile_log <- list()
 set.seed(mi_settings$seed + 1L)
 for (group_name in names(mi_profile_groups)) {
   fields <- mi_profile_groups[[group_name]]
@@ -1278,8 +1273,6 @@ for (group_name in names(mi_profile_groups)) {
       }
     }
   }
-  mi_profile_log[[group_name]] <- c(target_rows = length(target),
-                                    complete_donors = length(donors))
 }
 
 # Recheck applicability against each COMPLETED gate. Restore original skip
@@ -1343,7 +1336,6 @@ mi_same <- function(x, y) {
 }
 
 rhfsCompleted <- vector("list", mi_settings$m)
-mi_trace <- vector("list", mi_settings$m)
 for (j in seq_len(mi_settings$m)) {
   z <- mice::complete(rhfsMultiUnitMids, action = j)
   z_gate <- mi_raw
@@ -1351,8 +1343,6 @@ for (j in seq_len(mi_settings$m)) {
   for (w in intersect(names(z_gate), names(mi_constant)))
     z_gate[[w]] <- mi_data[[w]]
   full <- mi_original
-  changed <- integer(ncol(mi_raw))
-  names(changed) <- names(mi_raw)
   for (v in names(mi_raw)) {
     allowed <- mi_where[, v] | mi_fixed[, v]
     if (v %in% names(mi_constant)) allowed <- allowed | mi_constant[[v]]
@@ -1390,7 +1380,6 @@ for (j in seq_len(mi_settings$m)) {
     if (length(rows)) {
       if (anyNA(value[rows])) stop("MICE left eligible cells missing in ", v)
       full[[v]] <- mi_assign(full[[v]], mi_rows[rows], value[rows])
-      changed[v] <- length(rows)
     }
     # Later questions must use the DELIVERED parent. A provisional MICE year
     # can be restored to -9 after HOWACQ is completed; its CASHDWN child must
@@ -1432,62 +1421,17 @@ for (j in seq_len(mi_settings$m)) {
     }
   }
   rhfsCompleted[[j]] <- full
-  mi_trace[[j]] <- changed
 }
 
-# Audit trail, including left-behind structural/inadequately supported cells,
-# by variable and by imputation. A changed cell MUST have been -8/-9 before.
-mi_before <- vapply(mi_original, \(x)
-  sum(mi_code(x[mi_rows])), numeric(1))
-mi_after <- sapply(rhfsCompleted, \(z) vapply(z, \(x)
-  sum(mi_code(x[mi_rows])), numeric(1)))
-mi_changed <- do.call(cbind, mi_trace)
-rhfsMIaudit <- data.frame(
-  variable = names(mi_before),
-  missing_before = as.integer(mi_before),
-  filled_min = apply(mi_changed, 1, min),
-  filled_max = apply(mi_changed, 1, max),
-  missing_after_min = apply(mi_after, 1, min),
-  missing_after_max = apply(mi_after, 1, max),
-  row.names = NULL
-)
-rhfsMIaudit$retained_reason <- vapply(rhfsMIaudit$variable, \(v) {
-  if (v == "MLS")
-    return("Some -8 can become eligible after imputed advertising gates")
-  if (v == "CASHDWNAMT")
-    return("Some -8 can become eligible after imputed cash-down gate")
-  if (v %in% c("BROOMS", "RENT", "LEASLNG", "LNGTRMPRV",
-               "UNITSTAT", "RCONTROLAHS", "OFFSTPARKAHS"))
-    return("Single-unit questionnaire route")
-  if (v %in% c(mi_op, mi_cp))
-    return("Item N/A kept -8; unsupported 2023 capital blocks kept")
-  if (v %in% c("CAPEX_R", "CAPEXPU_R"))
-    return("2023 capital block skipped or all twelve sources -8")
-  if (v %in% c("MORTAMT_R", "OUTBAL_R"))
-    return("No debt, HELOC, or 2-4-unit PUF recode; gates rechecked")
-  if (v %in% c("HRSMNGMNT", mi_debt_child, mi_pay_child,
-               "YRPROPACQ_R", "PURPRICE_R", "CASHDWN",
-               "CASHDWNAMT", "WEEKLNGNUM", "RECCOMMREN",
-               "RNTAPPFEEWAIV", "NORNTAPPFEE", "PCTFEEWAIV_R",
-               "NUMOTHPROP", "NUMOTHUNITS", "WHYNOMRT"))
-    return("Conditional question; compare completed gate")
-  if (v %in% mi_pay) return("No occupied tenants or unanswered payment method")
-  if (v %in% mi_derived) return("Derived only with eligible source components")
-  "Known skip, sparse information, or unverified applicability"
-}, character(1))
 rhfsMIsettings <- list(
   knobs = mi_settings, method = rhfsMultiUnitMids$method,
   predictorMatrix = rhfsMultiUnitMids$predictorMatrix,
   where = rhfsMultiUnitMids$where,
   visitSequence = rhfsMultiUnitMids$visitSequence,
-  profile_groups = mi_profile_log,
   modeled_rows = mi_rows,
-  excluded_limited_rows = which(mi_multi & mi_limited),
-  fixed_zero_operating_items = colSums(mi_fixed[, mi_op, drop = FALSE]),
-  fixed_zero_capital_items = colSums(mi_fixed[, mi_cp, drop = FALSE]),
-  input_repo_sha = "8236f79fa2df00f0d8c8e860ce683b9d7e06eab6"
+  excluded_limited_rows = which(mi_multi & mi_limited)
 )
-# These are deliberately retained even if they show -8/-9 in the audit:
+# Remaining -8/-9 codes have these documented reasons:
 # single-unit-only RENT/BROOMS; genuine answered 'not applicable' expense
 # items; nested branches after an imputed no-answer gate; incomplete 2023
 # capital-expense blocks without adequate source information; and other
@@ -1495,43 +1439,10 @@ rhfsMIsettings <- list(
 # original -8 MLS and CASHDWNAMT cells become eligible only after their
 # parent gates are imputed; this original where mask did not model those
 # additional cells. WHYNOMRT in partial interviews and PUF-derived DEBTSERV
-# also remain unresolved. The
-# assisted-living/military limited interviews are excluded entirely because
-# their ordinary questionnaire was not administered and, for assisted living,
-# the methodology says ordinary financial questions make little sense.
-# These decisions and all remaining counts are visible in rhfsMIaudit.
-mi_observed_cap <- mi_value(mi_raw$CAPRATE_R[!mi_code(mi_raw$CAPRATE_R)])
-rhfsMIobservedCaprate <- c(n = length(mi_observed_cap),
-                           median = median(mi_observed_cap),
-                           p99 = unname(quantile(mi_observed_cap, .99)),
-                           max = max(mi_observed_cap))
-rhfsMIdiagnostics <- do.call(rbind, lapply(seq_along(rhfsCompleted), \(j) {
-  z <- rhfsCompleted[[j]]
-  miss_cap <- mi_code(mi_raw$CAPRATE_R)
-  miss_control <- mi_code(mi_raw$RCONTROL)
-  cap <- mi_value(z$CAPRATE_R[mi_rows[miss_cap]])
-  ctrl <- mi_value(z$RCONTROL[mi_rows[miss_control]])
-  data.frame(
-    imputation = j,
-    caprate_imputed = length(cap),
-    caprate_imputed_p01 = as.numeric(quantile(cap, .01)),
-    caprate_imputed_median = median(cap),
-    caprate_imputed_p99 = as.numeric(quantile(cap, .99)),
-    caprate_above_observed_p99 = sum(cap > rhfsMIobservedCaprate["p99"]),
-    caprate_outside_observed_range = sum(cap < min(mi_observed_cap) |
-                                           cap > max(mi_observed_cap)),
-    rent_control_imputed = length(ctrl),
-    rent_control_imputed_positive_share = mean(ctrl > 0),
-    rent_control_above_units_all_rows = sum(
-      mi_value(z$RCONTROL[mi_rows]) > mi_value(z$NUMUNITS_R[mi_rows])),
-    original_rent_bin_exceeds_units = sum(
-      mi_value(mi_raw$RENT1499_R) > mi_value(mi_raw$NUMUNITS_R))
-  )
-}))
-rhfsMItrace <- list(chainMean = rhfsMultiUnitMids$chainMean,
-                    chainVar = rhfsMultiUnitMids$chainVar,
-                    loggedEvents = rhfsMultiUnitMids$loggedEvents,
-                    loggedEvents_scope = "first worker only with futuremice")
+# also remain unresolved. Assisted-living/military limited interviews are
+# excluded because their ordinary questionnaire was not administered and, for
+# assisted living, the methodology says financial questions make little sense.
+# These values remain available for review in the completed data sets.
 # Attach the original replicate-weight columns to any completed copy for
 # future survey analyses. This prepares data only; no survey design is built.
 rhfsMIwithRepweights <- function(j = 1L) {
@@ -1544,20 +1455,6 @@ rhfsMIwithRepweights <- function(j = 1L) {
   if (!length(repnames)) stop("No REPWGT columns found in rhfs.original")
   cbind(rhfsCompleted[[j]], rhfs.original[ids, repnames, drop = FALSE])
 }
-# The completed-data audit is available in rhfsMIaudit. futuremice's ibind()
-# keeps only the first worker's loggedEvents; rhfsMItrace records this limit.
-print(subset(rhfsMIaudit, variable %in%
-               c("MRKTVAL_R", "TOTCOLL", "COMMRENT", mi_op,
-                 "OPEX_R", "CAPRATE_R", "RCONTROL")), row.names = FALSE)
-message("futuremice loggedEvents are from its first worker only.")
-if (NROW(rhfsMultiUnitMids$loggedEvents)) {
-  print(table(rhfsMultiUnitMids$loggedEvents$dep))
-  print(head(rhfsMultiUnitMids$loggedEvents, 5L))
-}
-print(rhfsMIsettings$profile_groups)
-print(rhfsMIobservedCaprate)
-print(rhfsMIdiagnostics, row.names = FALSE)
-rhfs.imputed <- rhfsCompleted[[1L]]  # example only; use all m copies for inference
 
 
 # Trace Graphs
@@ -1568,15 +1465,15 @@ plot(rhfsMultiUnitMids, c("TOTCOLL", "MRKTVAL_R", "OPEX_R"))
 lapply(seq_along(rhfsCompleted), function(i) {
   write.csv(rhfsCompleted[[i]], file = paste0("rhfsCompleted_", i, ".csv"), row.names = FALSE)
 })
-
 ```
+
 
 ```{r Survey Data Setup}
 # Brings back all of the columns that were dropped for convenience at the
 # beginning of Cleaning the Dataset
 rhfs <- rhfs |>
   left_join(
-    rhfs.original |> select(-any_of(names(rhfs)), CONTROLPUF),
+    rhfs.original |> select(-any_of(names(rhfs)), CONTROLPUF, -starts_with("J")),
     join_by(CONTROLPUF)
   ) |> 
   select(
@@ -1612,6 +1509,30 @@ df |>
     properties_se = properties_se / 1000, 
     moe = properties_se * 1.645 # 90% margin of error
   )
+
+
+rhfs.imputed.all <- lapply(rhfsCompleted, \(x)
+  x |>
+    left_join(
+      rhfs.original |> select(-any_of(names(rhfsCompleted[[1L]])), CONTROLPUF,
+                              -starts_with("J")),
+      join_by(CONTROLPUF),
+      relationship = "one-to-one"
+    ) |>
+    select(-SURVYR, -PCTFEEWAIV_R, -WEEKLNGPCT)
+)
+
+df.imputed <- lapply(rhfs.imputed.all, \(x)
+  x |>
+    select(-REPWGT0) |>
+    as_survey_rep(
+      repweights = starts_with("REPWGT"),
+      weights = WEIGHT,
+      type = "successive-difference",
+      combined_weights = TRUE,
+      mse = TRUE
+    )
+)
 ```
 
 ```{r 5 Best Multi-unit Models}
