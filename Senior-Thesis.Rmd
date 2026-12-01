@@ -129,16 +129,6 @@ rhfs.original <- rhfs.original |>
 ```
 
 ```{r Deterministic Cleaning}
-# Makes View(rhfs) much more productive.
-rhfs <- rhfs.original |> 
-  select(-starts_with("REPWGT"),
-         # J flag variables mark values that were manually reviewed; note that
-         # they may become relevant if outliers are under scrutiny.
-         -starts_with("J"),
-         # Poorly documented variable with 99.5% of its values missing
-         -WEEKLNGPCT
-         )
-
 # Diagnostic to check for NAs in the dataset
 missingvalues <- function(df) {
   NAs <- sum(sapply(df, \(x) sum(x == -8))) # Not applicable
@@ -150,7 +140,16 @@ missingvalues <- function(df) {
     perc.missing = (NAs + NRs) / prod(dim(df)) # % of missing values in the df
   )
 }
-missingvalues(rhfs)
+
+# Makes View(rhfs) much more productive.
+rhfs <- rhfs.original |> 
+  select(-starts_with("REPWGT"),
+         # J flag variables mark values that were manually reviewed; note that
+         # they may become relevant if outliers are under scrutiny.
+         -starts_with("J"),
+         # Poorly documented variable with 99.5% of its values missing
+         -WEEKLNGPCT
+         )
 
 
 # Handling known Trivially Missing values
@@ -821,652 +820,660 @@ saveRDS(rhfs, file = "rhfs.rds")
 ```
 
 ```{r mice Multi-unit Imputations}
-rhfs.imputed <- rhfs
-
-# The 3,987 ordinary multi-unit interviews are deliberately modeled, even when
-# PROPANS=2 prevented answers to the 2023 income/expense block.
-
-# The 61 assisted- living/military LIMITED interviews did not receive the
-# ordinary questionnaire; their financial/rent-control questions are not
-# comparable. They retain their original codes.
-
-# Requires mice, rpart, future, furrr, and parallelly packages.
-if (!requireNamespace("mice", quietly = TRUE) ||
-    !requireNamespace("rpart", quietly = TRUE) ||
-    !requireNamespace("future", quietly = TRUE) ||
-    !requireNamespace("furrr", quietly = TRUE) ||
-    !requireNamespace("parallelly", quietly = TRUE)) {
-  stop("Install 'mice', 'rpart', 'future', 'furrr', and 'parallelly' before this chunk.")
-}
-
-# SETTINGS: edit these together when rerunning the entire chunk. A single
-# futuremice() call creates m imputations, with maxit iterations per imputation.
-mi_settings <- list(
-  m = 10L,
-  maxit = 15L,
-  seed = 8252024L,
-  cart_minbucket = 8L,
-  cart_cp = 0.0001,
-  profile_donors = 5L,
-  use_log_weight = TRUE
-)
-# Leave one available logical core free, without starting more workers than m.
-mi_settings$n_core <- parallelly::availableCores(omit = 1L, max = mi_settings$m)
-
-mi_code <- function(x, code = c("-8", "-9")) {
-  !is.na(x) & as.character(x) %in% code
-}
-mi_value <- function(x) suppressWarnings(as.numeric(as.character(x)))
-mi_is <- function(x, values) as.character(x) %in% as.character(values)
-
-mi_original <- rhfs.imputed
-stopifnot(is.data.frame(mi_original),
-          all(c("NUMUNITS_R", "OUTCOME", "CAPRATE_R", "RCONTROL",
-                "WEIGHT", "SAMPSTRATA") %in% names(mi_original)))
-mi_multi <- !is.na(mi_value(mi_original$NUMUNITS_R)) &
-  mi_value(mi_original$NUMUNITS_R) > 1
-mi_limited <- grepl("assisted living limited|military limited",
-                    as.character(mi_original$OUTCOME), ignore.case = TRUE)
-mi_rows <- which(mi_multi & !mi_limited)
-mi_raw <- mi_original[mi_rows, , drop = FALSE]
-rownames(mi_raw) <- NULL
-mi_n <- nrow(mi_raw)
-if (!mi_n || anyNA(mi_raw$WEIGHT) || any(mi_value(mi_raw$WEIGHT) <= 0)) {
-  stop("No multi-unit rows, or nonpositive/missing survey weights.")
-}
-
-# Financial component definitions were verified against the released PUF.
-# OPTAX_R is a tax CATEGORY and is NOT part of the published OPEX_R sum.
-mi_op <- c("OPPAY", "OPINSUR", "OPELGAS", "OPWTRSWR", "OPREP",
-           "OPMNG", "OPPROTH", "OPSECUR", "OPLAND", "OPOTHEX")
-mi_cp <- c("CPHEATAMT", "CPRFAMT", "CPWINAMT", "CPDOORAMT",
-           "CPFLRAMT", "CPEXTAMT", "CPPLBAMT", "CPELEAMT",
-           "CPKITAMT", "CPBATAMT", "CPACCAMT", "CPOTHAMT")
-mi_derived <- c("COMMRENT", "OPEX_R", "CAPRATE_R", "MRKTVALPU_R",
-                "MRENTRCTS_R", "OPEXPU_R", "TRENTRCTPV_R",
-                "CAPEX_R", "CAPEXPU_R")
-stopifnot(all(c(mi_op, mi_cp, mi_derived) %in% names(mi_raw)))
-
-mi_op8 <- vapply(mi_raw[mi_op], mi_code, logical(mi_n), code = "-8")
-mi_cp8 <- vapply(mi_raw[mi_cp], mi_code, logical(mi_n), code = "-8")
-mi_all_op8 <- rowSums(mi_op8) == length(mi_op)
-mi_all_cp8 <- rowSums(mi_cp8) == length(mi_cp)
-mi_finance_skip <- mi_code(mi_raw$TOTCOLL, "-8")
-
-# An observed published OPEX_R is exactly the sum of reported nonnegative
-# items throughout this PUF, even in 564 cases with unreported items. Where
-# the nonnegative residual is ZERO, an unreported item is fixed at zero; this
-# explicitly assumes the published total covers the same ten expenses. The
-# nine inconsistent CAPEX totals do not support a general balancing rule.
-mi_zero_residual <- function(total, parts) {
-  t <- mi_value(mi_raw[[total]])
-  p <- sapply(mi_raw[parts], mi_value)
-  reported <- is.finite(p) & p >= 0
-  residual <- t - rowSums(ifelse(reported, p, 0))
-  is.finite(t) & t >= 0 & is.finite(residual) & abs(residual) < 1e-7
-}
-mi_zero_op <- mi_zero_residual("OPEX_R", mi_op)
-mi_zero_cp <- mi_zero_residual("CAPEX_R", mi_cp)
-mi_fixed <- matrix(FALSE, mi_n, ncol(mi_raw),
-                   dimnames = list(NULL, names(mi_raw)))
-for (v in mi_op) mi_fixed[, v] <- mi_zero_op & mi_code(mi_raw[[v]], "-9")
-for (v in mi_cp) mi_fixed[, v] <- mi_zero_cp & mi_code(mi_raw[[v]], "-9")
-
-# Eligible cells are determined from the ORIGINAL values. Gate questions
-# whose answers are themselves missing are provisionally eligible; after mice
-# fills the gate, a final check restores any now-inapplicable child to its
-# original -8/-9. Thus a respondent's genuine structural skips stay skipped.
-mi_where <- matrix(FALSE, mi_n, ncol(mi_raw),
-                   dimnames = list(NULL, names(mi_raw)))
-mi_core <- c("CAPRATE_R", "RCONTROL", "TOTCOLL", "MRKTVAL_R",
-             "COMMRENT", mi_op, "OPEX_R", "COMMSPACE", "RECCOMMREN",
-             "MRKTVALPU_R", "MRENTRCTS_R", "OPEXPU_R",
-             "TRENTRCTPV_R")
-mi_pay <- c("PAYONLINE", "PAYTHIRD", "PAYAPP", "PAYCREDIT",
-            "PAYCHK", "PAYCASH", "PAYOTH")
-mi_tax <- c("HISTORIC", "LOWINCTEN", "LOWINAREA", "ECONDEVLP", "OTHRCV")
-mi_debt_child <- c("DEBTNUM", "DEBT1", "YRMORT_R", "MORTAMT_R",
-                   "OUTBAL_R", "GREENMORT", "MORTGET", "LOCTYP",
-                   "REGPAY", "PMTAMT_R", "PMTFREQ", "RPIPRIN",
-                   "RPIPRPINS", "RPIPMI", "RPIPRPTAX", "APPVAL_R",
-                   "DEBTSERV")
-mi_pay_child <- c("PMTAMT_R", "PMTFREQ", "RPIPRIN", "RPIPRPINS",
-                  "RPIPMI", "RPIPRPTAX", "DEBTSERV")
-
-for (v in names(mi_raw)) {
-  a <- mi_code(mi_raw[[v]], "-9")
-  b <- mi_code(mi_raw[[v]], "-8")
-  if (v %in% mi_core) {
-    a <- a | b
-    if (v == "RECCOMMREN") {
-      a <- a & !mi_is(mi_raw$COMMSPACE, 2)
-    }
+if (!file.exists("rhfsCompleted.rds")) {
+  rhfs.imputed <- rhfs
+  
+  # The 3,987 ordinary multi-unit interviews are deliberately modeled, even when
+  # PROPANS=2 prevented answers to the 2023 income/expense block.
+  
+  # The 61 assisted- living/military LIMITED interviews did not receive the
+  # ordinary questionnaire; their financial/rent-control questions are not
+  # comparable. They retain their original codes.
+  
+  # Requires mice, rpart, future, furrr, and parallelly packages.
+  if (!requireNamespace("mice", quietly = TRUE) ||
+      !requireNamespace("rpart", quietly = TRUE) ||
+      !requireNamespace("future", quietly = TRUE) ||
+      !requireNamespace("furrr", quietly = TRUE) ||
+      !requireNamespace("parallelly", quietly = TRUE)) {
+    stop("Install 'mice', 'rpart', 'future', 'furrr', and 'parallelly' before this chunk.")
   }
-  if (v %in% mi_op) a <- mi_code(mi_raw[[v]], "-9") |
-    (b & mi_all_op8)
-  if (v %in% mi_cp) a <- a & !mi_finance_skip
-  if (v == "CAPEX_R") a <- a & !mi_finance_skip & !mi_all_cp8
-  if (v == "CAPEXPU_R") a <- a & !mi_finance_skip & !mi_all_cp8
-  # Property-tax expense is not an OPEX_R dollar component; permit its -9.
-  # CPRESAMT_R is the CURRENT reserves balance, so a 2023 skip does not make
-  # it inapplicable. Neither is a calculated CAPEX_R component.
-  if (v == "CPRESAMT_R") a <- a | b
-  if (v %in% mi_pay) a <- (a | b) & mi_value(mi_raw$TRENOC_R) > 0
-  if (v %in% c(mi_tax, "STLOWINC")) a <- a | b
-  if (v == "HRSMNGMNT") a <- (a | (b & mi_code(mi_raw$MNGMNT))) &
-    (mi_is(mi_raw$MNGMNT, 1) | mi_code(mi_raw$MNGMNT))
-  if (v %in% c("YRPROPACQ_R", "PURPRICE_R")) {
-    a <- (a | (b & mi_code(mi_raw$HOWACQ))) &
-      (mi_is(mi_raw$HOWACQ, 3) | mi_code(mi_raw$HOWACQ))
+  
+  # SETTINGS: edit these together when rerunning the entire chunk. A single
+  # futuremice() call creates m imputations, with maxit iterations per imputation.
+  mi_settings <- list(
+    m = 50L,
+    maxit = 15L,
+    seed = 8252024L,
+    cart_minbucket = 8L,
+    cart_cp = 0.0001,
+    profile_donors = 5L,
+    use_log_weight = TRUE
+  )
+  # Leave one available logical core free, without starting more workers than m.
+  mi_settings$n_core <- parallelly::availableCores(omit = 1L, max = mi_settings$m)
+  
+  mi_code <- function(x, code = c("-8", "-9")) {
+    !is.na(x) & as.character(x) %in% code
   }
-  if (v == "CASHDWN") a <- (a | (b & mi_code(mi_raw$YRPROPACQ_R))) &
-    (mi_is(mi_raw$YRPROPACQ_R, 1:2) |
-       mi_code(mi_raw$YRPROPACQ_R))
-  if (v == "CASHDWNAMT") a <- a &
-    (mi_is(mi_raw$CASHDWN, 1) | mi_code(mi_raw$CASHDWN))
-  if (v == "WEEKLNGNUM") a <- a &
-    (mi_is(mi_raw$WEEKLNG, 1) | mi_code(mi_raw$WEEKLNG))
-  if (v == "RNTAPPFEEWAIV") a <- a &
-    (mi_value(mi_raw$RNTAPPFEE_R) > 1 |
-       mi_code(mi_raw$RNTAPPFEE_R))
-  if (v == "NORNTAPPFEE") a <- a &
-    (mi_is(mi_raw$RNTAPPFEE_R, 1) |
-       mi_code(mi_raw$RNTAPPFEE_R))
-  if (v == "PCTFEEWAIV_R") a <- a &
-    (mi_is(mi_raw$RNTAPPFEEWAIV, 1:2) |
-       mi_code(mi_raw$RNTAPPFEEWAIV))
-  # CONCSS refers to NEW tenants; current tenants can have concessions even
-  # when CONCSS=1. The PUF contains positive CONCSSNUM in that category.
-  if (v == "CONCSSNUM") a <- a &
-    (mi_is(mi_raw$CONCSS, 1:4) | mi_code(mi_raw$CONCSS))
-  if (v == "YRPROPREHAB_R") a <- (a |
-      (b & mi_code(mi_raw$HOWACQ))) &
-    (mi_is(mi_raw$HOWACQ, 2) | mi_code(mi_raw$HOWACQ))
-  if (v == "RECCOMMREN") a <- a &
-    (mi_is(mi_raw$COMMSPACE, 1) | mi_code(mi_raw$COMMSPACE))
-  if (v %in% c("NUMOTHPROP", "NUMOTHUNITS")) a <- a &
-    (mi_is(mi_raw$OWNOTHPROP, 1) |
-       mi_code(mi_raw$OWNOTHPROP))
-  if (v == "WHYNOMRT") a <- a &
-    (mi_is(mi_raw$DEBT, 2) | mi_code(mi_raw$DEBT))
-  if (v %in% mi_debt_child) a <- (a | (b & mi_code(mi_raw$DEBT))) &
-    (mi_is(mi_raw$DEBT, 1) | mi_code(mi_raw$DEBT))
-  if (v == "APPVAL_R") a <- a |
-    (b & mi_is(mi_raw$DEBT, 1) & mi_is(mi_raw$DEBT1, c(1, 2, 4)))
-  if (v == "MORTGET") a <- a |
-    (b & mi_is(mi_raw$DEBT, 1) & mi_is(mi_raw$DEBT1, c(1, 2, 4)))
-  if (v %in% c("MORTAMT_R", "OUTBAL_R"))
-    a <- a & !mi_is(mi_raw$NUMCAT_R, "2-4 Units")
-  if (v == "LOCTYP") a <- a &
-    (mi_is(mi_raw$DEBT1, 3) | mi_code(mi_raw$DEBT1))
-  if (v %in% mi_pay_child) a <- a &
-    (mi_is(mi_raw$REGPAY, 1) | mi_code(mi_raw$REGPAY))
-  if (v %in% c("ADWEBSITE", "ADONLINE", "ADOTHONLINE",
-               "ADNEWSPAPER", "ADAGENCY", "ADAGENT", "MLS")) {
-    a <- a & (mi_is(mi_raw$ADVERTISE, 1) |
-              mi_code(mi_raw$ADVERTISE))
-    if (v == "ADWEBSITE") a <- a & mi_value(mi_raw$NUMUNITS_R) >= 10
-    if (v == "MLS") a <- a & (mi_is(mi_raw$ADAGENT, 1) |
-                              mi_code(mi_raw$ADAGENT))
+  mi_value <- function(x) suppressWarnings(as.numeric(as.character(x)))
+  mi_is <- function(x, values) as.character(x) %in% as.character(values)
+  
+  mi_original <- rhfs.imputed
+  stopifnot(is.data.frame(mi_original),
+            all(c("NUMUNITS_R", "OUTCOME", "CAPRATE_R", "RCONTROL",
+                  "WEIGHT", "SAMPSTRATA") %in% names(mi_original)))
+  mi_multi <- !is.na(mi_value(mi_original$NUMUNITS_R)) &
+    mi_value(mi_original$NUMUNITS_R) > 1
+  mi_limited <- grepl("assisted living limited|military limited",
+                      as.character(mi_original$OUTCOME), ignore.case = TRUE)
+  mi_rows <- which(mi_multi & !mi_limited)
+  mi_raw <- mi_original[mi_rows, , drop = FALSE]
+  rownames(mi_raw) <- NULL
+  mi_n <- nrow(mi_raw)
+  if (!mi_n || anyNA(mi_raw$WEIGHT) || any(mi_value(mi_raw$WEIGHT) <= 0)) {
+    stop("No multi-unit rows, or nonpositive/missing survey weights.")
   }
-  if (v %in% c("BROOMS", "RENT", "LEASLNG", "LNGTRMPRV",
-               "UNITSTAT", "RCONTROLAHS", "OFFSTPARKAHS")) {
-    a[] <- FALSE   # single-unit survey route / structural labels
+  
+  # Financial component definitions were verified against the released PUF.
+  # OPTAX_R is a tax CATEGORY and is NOT part of the published OPEX_R sum.
+  mi_op <- c("OPPAY", "OPINSUR", "OPELGAS", "OPWTRSWR", "OPREP",
+             "OPMNG", "OPPROTH", "OPSECUR", "OPLAND", "OPOTHEX")
+  mi_cp <- c("CPHEATAMT", "CPRFAMT", "CPWINAMT", "CPDOORAMT",
+             "CPFLRAMT", "CPEXTAMT", "CPPLBAMT", "CPELEAMT",
+             "CPKITAMT", "CPBATAMT", "CPACCAMT", "CPOTHAMT")
+  mi_derived <- c("COMMRENT", "OPEX_R", "CAPRATE_R", "MRKTVALPU_R",
+                  "MRENTRCTS_R", "OPEXPU_R", "TRENTRCTPV_R",
+                  "CAPEX_R", "CAPEXPU_R")
+  stopifnot(all(c(mi_op, mi_cp, mi_derived) %in% names(mi_raw)))
+  
+  mi_op8 <- vapply(mi_raw[mi_op], mi_code, logical(mi_n), code = "-8")
+  mi_cp8 <- vapply(mi_raw[mi_cp], mi_code, logical(mi_n), code = "-8")
+  mi_all_op8 <- rowSums(mi_op8) == length(mi_op)
+  mi_all_cp8 <- rowSums(mi_cp8) == length(mi_cp)
+  mi_finance_skip <- mi_code(mi_raw$TOTCOLL, "-8")
+  
+  # An observed published OPEX_R is exactly the sum of reported nonnegative
+  # items throughout this PUF, even in 564 cases with unreported items. Where
+  # the nonnegative residual is ZERO, an unreported item is fixed at zero; this
+  # explicitly assumes the published total covers the same ten expenses. The
+  # nine inconsistent CAPEX totals do not support a general balancing rule.
+  mi_zero_residual <- function(total, parts) {
+    t <- mi_value(mi_raw[[total]])
+    p <- sapply(mi_raw[parts], mi_value)
+    reported <- is.finite(p) & p >= 0
+    residual <- t - rowSums(ifelse(reported, p, 0))
+    is.finite(t) & t >= 0 & is.finite(residual) & abs(residual) < 1e-7
   }
-  mi_where[, v] <- (a %in% TRUE) & !mi_fixed[, v]
-}
-
-# `-8` on an isolated Q16/Q17 cost item means the item does not contribute
-# dollars, but remains -8 in the delivered data. An all--8 Q16 expense vector
-# with missing total is DIFFERENT: it gets modeled so that a cap rate can be
-# constructed. The analogous all--8 Q17 vector stays unresolved (non-core).
-mi_data <- mi_raw
-for (v in names(mi_raw)) {
-  x <- mi_raw[[v]]
-  if (is.factor(x)) x <- as.character(x)
-  if (is.character(x)) {
-    good <- !mi_code(x) & !is.na(x) &
-      !is.na(suppressWarnings(as.numeric(x)))
-    numeric_like <- sum(good) > 15 && length(unique(x[good])) > 15 &&
-      (sum(good) / max(1L, sum(!mi_code(x) & !is.na(x)))) > 0.45
-    if (numeric_like) x <- mi_value(x)
-    else {
-      x[mi_code(x)] <- NA_character_
-      # Existing cleaning placed descriptive structural-skip labels here;
-      # they are preserved in mi_original, but are not response donors.
-      x[!is.na(x) & !grepl("^[+-]?[0-9]+(\\.[0-9]+)?$", x)] <- NA_character_
-      x <- factor(x)
-    }
-  }
-  if (is.numeric(x)) x[mi_code(x)] <- NA_real_
-  if (v %in% c(mi_op, mi_cp)) {
-    item8 <- mi_code(mi_raw[[v]], "-8")
-    if (v %in% mi_op) item8 <- item8 & !mi_all_op8
-    if (v %in% mi_cp) item8 <- item8 & !mi_all_cp8 & !mi_finance_skip
-    x[item8] <- 0
-  }
-  if (any(mi_fixed[, v])) x[mi_fixed[, v]] <- 0
-  mi_data[[v]] <- x
-}
-
-# Do not pass structurally unfilled columns as predictors: CART and PMM require
-# complete predictor matrices. Use complete, substantive design/size anchors,
-# not the CONTROLPUF identifier. Log weight reduces the extreme right tail;
-# it is a predictor, NOT a substitute for survey weights in subsequent models.
-mi_data$.mi_logunits <- log1p(mi_value(mi_raw$NUMUNITS_R))
-mi_data$.mi_strata <- factor(mi_raw$SAMPSTRATA)
-mi_data$.mi_numcat <- factor(mi_raw$NUMCAT_R)
-mi_data$.mi_occ <- log1p(pmax(0, mi_value(mi_raw$TRENOC_R)))
-mi_data$.mi_vac <- log1p(pmax(0, mi_value(mi_raw$TOTRENTVAC)))
-mi_data$.mi_rent1499 <- log1p(pmax(0, mi_value(mi_raw$RENT1499_R)))
-mi_data$.mi_logweight <- log1p(mi_value(mi_raw$WEIGHT))
-mi_anchors <- c(".mi_logunits", ".mi_strata", ".mi_numcat",
-                ".mi_occ", ".mi_vac", ".mi_rent1499")
-if (mi_settings$use_log_weight) mi_anchors <- c(mi_anchors, ".mi_logweight")
-if (anyNA(mi_data[mi_anchors])) stop("One of the complete MI anchors has NA.")
-
-# One extra latent amount allows COMMRENT to be derived from its gate:
-# a property with RECCOMMREN=2 has zero commercial rent; otherwise the amount
-# is drawn from the observed commercial-rent distribution. This extra column
-# is a modeling helper and is NOT appended to the delivered RHFS data.
-mi_data$.mi_commamount <- mi_data$COMMRENT
-mi_where <- cbind(mi_where, matrix(FALSE, mi_n, ncol(mi_data) - ncol(mi_raw),
-                               dimnames = list(NULL, setdiff(names(mi_data),
-                                                              names(mi_raw)))))
-mi_where[, ".mi_commamount"] <- mi_where[, "COMMRENT"]
-mi_targets <- names(mi_data)[colSums(mi_where) > 0]
-
-# Remove unneeded columns from mice's input; they are still available intact
-# in the completed full-data copies. A one-level response has no statistical
-# model, so only its explicit observed category is filled provisionally.
-mi_constant <- list()
-for (v in mi_targets) {
-  donor <- mi_data[[v]][!is.na(mi_data[[v]])]
-  levels_seen <- unique(as.character(donor))
-  if (!length(levels_seen)) stop("No respondent donor for ", v)
-  if (length(levels_seen) == 1L && !v %in% mi_derived) {
-    mi_data[[v]][mi_where[, v]] <- donor[1L]
-    mi_constant[[v]] <- mi_where[, v]
-    mi_where[, v] <- FALSE
-  }
-}
-mi_targets <- names(mi_data)[colSums(mi_where) > 0]
-# Passive formulas require their source columns EVEN WHEN the source is fully
-# observed. Keep each such column with method='' if it has no imputation mask.
-mi_sources <- c("NUMUNITS_R", "TRENOC_R", mi_op, mi_cp,
-                "RECCOMMREN", "TOTCOLL", "MRKTVAL_R", "OPEX_R",
-                "CAPEX_R", ".mi_commamount")
-mi_input <- mi_data[unique(c(mi_targets, mi_anchors, mi_sources))]
-mi_mask <- mi_where[, names(mi_input), drop = FALSE]
-mi_methods <- setNames(rep("", ncol(mi_input)), names(mi_input))
-mi_methods[mi_targets] <- "cart"
-mi_methods["RCONTROL"] <- "rhfs_rcontrol"
-mi_methods["RECCOMMREN"] <- "rhfs_recc"
-# Only ten HELOC respondents answered LOCTYP. Sample their observed codes;
-# a tree with sixteen predictors is not supported by ten donors.
-mi_methods["LOCTYP"] <- "sample"
-
-# Standard CART retains observed numeric ranges, integer counts, and factor
-# categories. The rent-control hurdle separates the large zero mass from the
-# positive (possibly greater-than-NUMUNITS_R) donor counts without truncating.
-mice.impute.rhfs_rcontrol <- function(y, ry, x, wy = NULL,
-                                     minbucket = 8L, cp = 0.0001, ...) {
-  z <- factor(ifelse(is.na(y), NA_character_,
-                     ifelse(y > 0, "positive", "zero")),
-              levels = c("zero", "positive"))
-  has_control <- mice::mice.impute.cart(z, ry, x, wy,
-                                        minbucket = minbucket, cp = cp, ...)
-  positive <- mice::mice.impute.cart(y, ry & !is.na(y) & y > 0, x, wy,
-                                     minbucket = minbucket, cp = cp, ...)
-  as.numeric(ifelse(as.character(has_control) == "positive", positive, 0))
-}
-
-# When COMMSPACE is modeled as 'no commercial space', the nested gate is
-# deterministically 'no commercial rent'. COMMSPACE is visited first.
-mice.impute.rhfs_recc <- function(y, ry, x, wy = NULL,
-                                 minbucket = 8L, cp = 0.0001, ...) {
-  out <- mice::mice.impute.cart(y, ry, x, wy,
-                                minbucket = minbucket, cp = cp, ...)
-  # The source Rmd stores COMMSPACE as a factor. MICE may dummy-code it as
-  # COMMSPACE2; accept either the factor design or a numeric 1/2 column.
-  if ("COMMSPACE2" %in% colnames(x)) {
-    no_space <- x[wy, "COMMSPACE2"] == 1
-  } else if ("COMMSPACE1" %in% colnames(x)) {
-    no_space <- x[wy, "COMMSPACE1"] == 0
-  } else if ("COMMSPACE" %in% colnames(x)) {
-    no_space <- x[wy, "COMMSPACE"] == 2
-  } else {
-    stop("Missing COMMSPACE predictor in RECCOMMREN")
-  }
-  out[no_space] <- if (is.factor(y)) "2" else 2
-  out
-}
-
-mi_op_formula <- paste0("~I(", paste0("pmax(", mi_op, ", 0)",
-                                  collapse = " + "), ")")
-mi_cp_formula <- paste0("~I(", paste0("pmax(", mi_cp, ", 0)",
-                                  collapse = " + "), ")")
-mi_passive <- c(
-  COMMRENT = "~I(ifelse(as.character(RECCOMMREN) == '2', 0, .mi_commamount))",
-  OPEX_R = mi_op_formula,
-  CAPRATE_R = "~I(round((TOTCOLL + COMMRENT - OPEX_R) / MRKTVAL_R, 4))",
-  MRKTVALPU_R = "~I(round(MRKTVAL_R / NUMUNITS_R, 4))",
-  MRENTRCTS_R = "~I(round(TOTCOLL / NUMUNITS_R / 12, 4))",
-  OPEXPU_R = "~I(round(OPEX_R / NUMUNITS_R, 4))",
-  TRENTRCTPV_R = "~I(round((TOTCOLL + COMMRENT) / MRKTVAL_R, 4))",
-  CAPEX_R = mi_cp_formula,
-  CAPEXPU_R = "~I(round(CAPEX_R / NUMUNITS_R, 4))"
-)
-mi_methods[intersect(names(mi_passive), mi_targets)] <-
-  mi_passive[intersect(names(mi_passive), mi_targets)]
-
-mi_predictors <- matrix(0L, ncol(mi_input), ncol(mi_input),
-                        dimnames = list(names(mi_input), names(mi_input)))
-for (v in mi_targets) mi_predictors[v, mi_anchors] <- 1L
-# The primary variables are imputed for EVERY ordinary multi-unit row, so
-# they may safely become joint predictors once initialized by mice.
-mi_fin_predict <- c("RCONTROL", "TOTCOLL", "MRKTVAL_R")
-for (v in setdiff(mi_targets, c("CAPRATE_R", "OPEX_R", "CAPEX_R"))) {
-  p <- intersect(mi_fin_predict, names(mi_input))
-  mi_predictors[v, setdiff(p, v)] <- 1L
-}
-if ("RCONTROL" %in% mi_targets && "CAPRATE_R" %in% mi_targets)
-  mi_predictors["RCONTROL", "CAPRATE_R"] <- 1L
-if (".mi_commamount" %in% mi_targets && "RECCOMMREN" %in% mi_targets)
-  mi_predictors[".mi_commamount", "RECCOMMREN"] <- 1L
-if ("RECCOMMREN" %in% mi_targets && "COMMSPACE" %in% mi_targets)
-  mi_predictors["RECCOMMREN", "COMMSPACE"] <- 1L
-diag(mi_predictors) <- 0L
-mi_predictors[intersect(names(mi_passive), rownames(mi_predictors)), ] <- 0L
-mi_predictors["LOCTYP", ] <- 0L
-
-mi_order <- c("COMMSPACE", "RECCOMMREN", ".mi_commamount", "COMMRENT",
-              "TOTCOLL", "MRKTVAL_R", mi_op, "OPEX_R", "CAPRATE_R",
-              "RCONTROL", mi_cp, "CAPEX_R", "MRKTVALPU_R",
-              "MRENTRCTS_R", "OPEXPU_R", "TRENTRCTPV_R", "CAPEXPU_R")
-mi_visit <- c(intersect(mi_order, mi_targets), setdiff(mi_targets, mi_order))
-stopifnot(length(mi_visit) == length(unique(mi_visit)),
-          setequal(mi_visit, mi_targets),
-          all(colnames(mi_input) == colnames(mi_mask)))
-
-# Exactly ONE final futuremice() run. There is no call to srvyr here.
-# Evaluate the arguments here so worker sessions do not need caller variables.
-ignore_vec <- as.character(mi_raw$CONTROLPUF) == "103884"
-rhfsMultiUnitMids <- do.call(mice::futuremice, list(
-  data = mi_input,
-  m = mi_settings$m,
-  n.core = mi_settings$n_core,
-  parallelseed = mi_settings$seed,
-  globals = list(mice.impute.rhfs_rcontrol = mice.impute.rhfs_rcontrol,
-                 mice.impute.rhfs_recc = mice.impute.rhfs_recc),
-  maxit = mi_settings$maxit,
-  method = mi_methods,
-  where = mi_mask,
-  predictorMatrix = mi_predictors,
-  visitSequence = mi_visit,
-  minbucket = mi_settings$cart_minbucket,
-  cp = mi_settings$cart_cp,
-  ignore = ignore_vec
-))
-
-# The 26 missing rent-bin columns share the same 72 rows. RENT1499_R is
-# ALREADY OBSERVED on those rows. Independently drawn rent bins can invent
-# an impossible mix; replace their MICE draws with a jointly sampled complete
-# respondent profile, conditional on size, occupied units, and observed rent
-# bin 1499. The four bedroom counts (24 jointly missing rows) use the same
-# principle. These replacements update mids$imp itself, so mice::complete()
-# and the exported full data sets agree. No observed cell is changed. Four
-# target rows already have observed RENT1499_R greater than NUMUNITS_R; no
-# profile can repair that conflict while preserving the observed count.
-mi_profile_groups <- list(
-  rent = intersect(grep("^RENT.*_R$", names(mi_raw), value = TRUE),
-                   mi_targets),
-  bedroom = intersect(c("BED0_R", "BED1_R", "BED2_R", "BED3_R"),
-                        mi_targets)
-)
-mi_profile_groups$rent <- setdiff(mi_profile_groups$rent, "RENT1499_R")
-set.seed(mi_settings$seed + 1L)
-for (group_name in names(mi_profile_groups)) {
-  fields <- mi_profile_groups[[group_name]]
-  if (length(fields) < 2L) next
-  target <- which(rowSums(mi_mask[, fields, drop = FALSE]) > 0L)
-  donors <- which(rowSums(vapply(mi_raw[fields], mi_code,
-                               logical(mi_n))) == 0L)
-  if (!length(target) || !length(donors)) next
-  for (j in seq_len(mi_settings$m)) {
-    for (r in target) {
-      # Unlike matching exactly on an extreme unit count, logarithmic
-      # distances retain a feasible donor pool across property sizes.
-      pool <- donors
-      if (group_name == "bedroom") {
-        bed_sums <- rowSums(sapply(mi_raw[fields], mi_value)[pool,
-                                                   , drop = FALSE])
-        same_size <- mi_value(mi_raw$NUMUNITS_R[pool]) ==
-          mi_value(mi_raw$NUMUNITS_R[r]) &
-          bed_sums == mi_value(mi_raw$NUMUNITS_R[r])
-        if (any(same_size)) pool <- pool[same_size]
-      }
-      d <- 2 * abs(log1p(mi_value(mi_raw$NUMUNITS_R[pool])) -
-                   log1p(mi_value(mi_raw$NUMUNITS_R[r]))) +
-        abs(log1p(pmax(0, mi_value(mi_raw$TRENOC_R[pool]))) -
-            log1p(pmax(0, mi_value(mi_raw$TRENOC_R[r]))))
-      if (group_name == "rent") {
-        d <- d + 3 * abs(log1p(mi_value(mi_raw$RENT1499_R[pool])) -
-                         log1p(mi_value(mi_raw$RENT1499_R[r])))
-        known_bin <- mi_value(mi_raw$RENT1499_R[r])
-        other_counts <- rowSums(sapply(mi_raw[fields], mi_value)[pool,
-                                               , drop = FALSE])
-        feasible <- (other_counts + known_bin <=
-                     mi_value(mi_raw$NUMUNITS_R[r]))
-        if (any(feasible)) d[!feasible] <- Inf
-      }
-      candidate <- pool[head(order(d), mi_settings$profile_donors)]
-      candidate <- candidate[is.finite(d[match(candidate, pool)])]
-      if (!length(candidate)) stop("No coherent ", group_name,
-                                   " donor for row ", r)
-      selected <- candidate[sample.int(length(candidate), 1L)]
-      for (v in fields) {
-        if (!mi_mask[r, v]) next
-        ix <- match(as.character(r), rownames(rhfsMultiUnitMids$imp[[v]]))
-        if (is.na(ix)) stop("MIDS row alignment failed for ", v, " row ", r)
-        rhfsMultiUnitMids$imp[[v]][ix, j] <- mi_raw[[v]][selected]
-      }
-    }
-  }
-}
-
-# Recheck applicability against each COMPLETED gate. Restore original skip
-# codes for conditional children whose gate now says 'not asked'. The two
-# principal outcomes and the four cap-rate inputs are never restored here.
-mi_applicable <- function(v, z) {
-  n <- nrow(z)
-  yes <- rep(TRUE, n)
-  known <- function(w, values) mi_is(z[[w]], values)
-  if (v %in% mi_pay) yes <- mi_value(z$TRENOC_R) > 0
-  if (v == "HRSMNGMNT") yes <- known("MNGMNT", 1)
-  if (v %in% c("YRPROPACQ_R", "PURPRICE_R")) yes <- known("HOWACQ", 3)
-  if (v == "CASHDWN") yes <- known("YRPROPACQ_R", 1:2)
-  if (v == "CASHDWNAMT") yes <- known("CASHDWN", 1)
-  if (v == "WEEKLNGNUM") yes <- known("WEEKLNG", 1)
-  if (v == "NORNTAPPFEE") yes <- known("RNTAPPFEE_R", 1)
-  if (v == "RNTAPPFEEWAIV") yes <- mi_value(z$RNTAPPFEE_R) > 1
-  if (v == "PCTFEEWAIV_R") yes <- known("RNTAPPFEEWAIV", 1:2)
-  if (v == "CONCSSNUM") yes <- known("CONCSS", 1:4)
-  if (v == "YRPROPREHAB_R") yes <- known("HOWACQ", 2)
-  if (v == "RECCOMMREN") yes <- known("COMMSPACE", 1)
-  if (v %in% c("NUMOTHPROP", "NUMOTHUNITS")) yes <- known("OWNOTHPROP", 1)
-  if (v == "WHYNOMRT") yes <- known("DEBT", 2)
-  if (v %in% mi_debt_child) yes <- known("DEBT", 1)
-  if (v %in% c("MORTAMT_R", "OUTBAL_R"))
-    yes <- yes & !known("NUMCAT_R", "2-4 Units")
-  if (v == "LOCTYP") yes <- yes & known("DEBT1", 3)
-  if (v %in% mi_pay_child) yes <- yes & known("REGPAY", 1)
-  if (v %in% c("ADWEBSITE", "ADONLINE", "ADOTHONLINE",
-               "ADNEWSPAPER", "ADAGENCY", "ADAGENT", "MLS"))
-    yes <- known("ADVERTISE", 1)
-  if (v == "ADWEBSITE") yes <- yes & mi_value(z$NUMUNITS_R) >= 10
-  if (v == "MLS") yes <- yes & known("ADAGENT", 1)
-  yes %in% TRUE
-}
-
-# Assign to original class where possible, including existing factor columns
-# with numeric response levels AND descriptive labels. No donor ever becomes a
-# new explanatory structural label.
-mi_assign <- function(x, positions, values) {
-  if (!length(positions)) return(x)
-  if (is.factor(x)) {
-    out <- as.character(x)
-    out[positions] <- as.character(values)
-    return(factor(out, levels = unique(c(levels(x), out[positions]))))
-  }
-  if (is.character(x)) {
-    x[positions] <- as.character(values)
-    return(x)
-  }
-  x[positions] <- as.numeric(as.character(values))
-  x
-}
-
-# Compare numeric cells as numbers: as.character() can format an unchanged
-# integer differently after an imputed value changes its column's storage.
-mi_same <- function(x, y) {
-  if (is.numeric(x) && is.numeric(y))
-    return(identical(as.numeric(x), as.numeric(y)))
-  identical(as.character(x), as.character(y))
-}
-
-rhfsCompleted <- vector("list", mi_settings$m)
-for (j in seq_len(mi_settings$m)) {
-  z <- mice::complete(rhfsMultiUnitMids, action = j)
-  z_gate <- mi_raw
-  for (w in intersect(names(z_gate), names(z))) z_gate[[w]] <- z[[w]]
-  for (w in intersect(names(z_gate), names(mi_constant)))
-    z_gate[[w]] <- mi_data[[w]]
-  full <- mi_original
+  mi_zero_op <- mi_zero_residual("OPEX_R", mi_op)
+  mi_zero_cp <- mi_zero_residual("CAPEX_R", mi_cp)
+  mi_fixed <- matrix(FALSE, mi_n, ncol(mi_raw),
+                     dimnames = list(NULL, names(mi_raw)))
+  for (v in mi_op) mi_fixed[, v] <- mi_zero_op & mi_code(mi_raw[[v]], "-9")
+  for (v in mi_cp) mi_fixed[, v] <- mi_zero_cp & mi_code(mi_raw[[v]], "-9")
+  
+  # Eligible cells are determined from the ORIGINAL values. Gate questions
+  # whose answers are themselves missing are provisionally eligible; after mice
+  # fills the gate, a final check restores any now-inapplicable child to its
+  # original -8/-9. Thus a respondent's genuine structural skips stay skipped.
+  mi_where <- matrix(FALSE, mi_n, ncol(mi_raw),
+                     dimnames = list(NULL, names(mi_raw)))
+  mi_core <- c("CAPRATE_R", "RCONTROL", "TOTCOLL", "MRKTVAL_R",
+               "COMMRENT", mi_op, "OPEX_R", "COMMSPACE", "RECCOMMREN",
+               "MRKTVALPU_R", "MRENTRCTS_R", "OPEXPU_R",
+               "TRENTRCTPV_R")
+  mi_pay <- c("PAYONLINE", "PAYTHIRD", "PAYAPP", "PAYCREDIT",
+              "PAYCHK", "PAYCASH", "PAYOTH")
+  mi_tax <- c("HISTORIC", "LOWINCTEN", "LOWINAREA", "ECONDEVLP", "OTHRCV")
+  mi_debt_child <- c("DEBTNUM", "DEBT1", "YRMORT_R", "MORTAMT_R",
+                     "OUTBAL_R", "GREENMORT", "MORTGET", "LOCTYP",
+                     "REGPAY", "PMTAMT_R", "PMTFREQ", "RPIPRIN",
+                     "RPIPRPINS", "RPIPMI", "RPIPRPTAX", "APPVAL_R",
+                     "DEBTSERV")
+  mi_pay_child <- c("PMTAMT_R", "PMTFREQ", "RPIPRIN", "RPIPRPINS",
+                    "RPIPMI", "RPIPRPTAX", "DEBTSERV")
+  
   for (v in names(mi_raw)) {
-    allowed <- mi_where[, v] | mi_fixed[, v]
-    if (v %in% names(mi_constant)) allowed <- allowed | mi_constant[[v]]
-    if (!any(allowed)) {
-      z_gate[[v]] <- full[[v]][mi_rows]
-      next
+    a <- mi_code(mi_raw[[v]], "-9")
+    b <- mi_code(mi_raw[[v]], "-8")
+    if (v %in% mi_core) {
+      a <- a | b
+      if (v == "RECCOMMREN") {
+        a <- a & !mi_is(mi_raw$COMMSPACE, 2)
+      }
     }
-    if (v %in% names(mi_input)) {
-      value <- z[[v]]
+    if (v %in% mi_op) a <- mi_code(mi_raw[[v]], "-9") |
+      (b & mi_all_op8)
+    if (v %in% mi_cp) a <- a & !mi_finance_skip
+    if (v == "CAPEX_R") a <- a & !mi_finance_skip & !mi_all_cp8
+    if (v == "CAPEXPU_R") a <- a & !mi_finance_skip & !mi_all_cp8
+    # Property-tax expense is not an OPEX_R dollar component; permit its -9.
+    # CPRESAMT_R is the CURRENT reserves balance, so a 2023 skip does not make
+    # it inapplicable. Neither is a calculated CAPEX_R component.
+    if (v == "CPRESAMT_R") a <- a | b
+    if (v %in% mi_pay) a <- (a | b) & mi_value(mi_raw$TRENOC_R) > 0
+    if (v %in% c(mi_tax, "STLOWINC")) a <- a | b
+    if (v == "HRSMNGMNT") a <- (a | (b & mi_code(mi_raw$MNGMNT))) &
+      (mi_is(mi_raw$MNGMNT, 1) | mi_code(mi_raw$MNGMNT))
+    if (v %in% c("YRPROPACQ_R", "PURPRICE_R")) {
+      a <- (a | (b & mi_code(mi_raw$HOWACQ))) &
+        (mi_is(mi_raw$HOWACQ, 3) | mi_code(mi_raw$HOWACQ))
+    }
+    if (v == "CASHDWN") a <- (a | (b & mi_code(mi_raw$YRPROPACQ_R))) &
+      (mi_is(mi_raw$YRPROPACQ_R, 1:2) |
+         mi_code(mi_raw$YRPROPACQ_R))
+    if (v == "CASHDWNAMT") a <- a &
+      (mi_is(mi_raw$CASHDWN, 1) | mi_code(mi_raw$CASHDWN))
+    if (v == "WEEKLNGNUM") a <- a &
+      (mi_is(mi_raw$WEEKLNG, 1) | mi_code(mi_raw$WEEKLNG))
+    if (v == "RNTAPPFEEWAIV") a <- a &
+      (mi_value(mi_raw$RNTAPPFEE_R) > 1 |
+         mi_code(mi_raw$RNTAPPFEE_R))
+    if (v == "NORNTAPPFEE") a <- a &
+      (mi_is(mi_raw$RNTAPPFEE_R, 1) |
+         mi_code(mi_raw$RNTAPPFEE_R))
+    if (v == "PCTFEEWAIV_R") a <- a &
+      (mi_is(mi_raw$RNTAPPFEEWAIV, 1:2) |
+         mi_code(mi_raw$RNTAPPFEEWAIV))
+    # CONCSS refers to NEW tenants; current tenants can have concessions even
+    # when CONCSS=1. The PUF contains positive CONCSSNUM in that category.
+    if (v == "CONCSSNUM") a <- a &
+      (mi_is(mi_raw$CONCSS, 1:4) | mi_code(mi_raw$CONCSS))
+    if (v == "YRPROPREHAB_R") a <- (a |
+        (b & mi_code(mi_raw$HOWACQ))) &
+      (mi_is(mi_raw$HOWACQ, 2) | mi_code(mi_raw$HOWACQ))
+    if (v == "RECCOMMREN") a <- a &
+      (mi_is(mi_raw$COMMSPACE, 1) | mi_code(mi_raw$COMMSPACE))
+    if (v %in% c("NUMOTHPROP", "NUMOTHUNITS")) a <- a &
+      (mi_is(mi_raw$OWNOTHPROP, 1) |
+         mi_code(mi_raw$OWNOTHPROP))
+    if (v == "WHYNOMRT") a <- a &
+      (mi_is(mi_raw$DEBT, 2) | mi_code(mi_raw$DEBT))
+    if (v %in% mi_debt_child) a <- (a | (b & mi_code(mi_raw$DEBT))) &
+      (mi_is(mi_raw$DEBT, 1) | mi_code(mi_raw$DEBT))
+    if (v == "APPVAL_R") a <- a |
+      (b & mi_is(mi_raw$DEBT, 1) & mi_is(mi_raw$DEBT1, c(1, 2, 4)))
+    if (v == "MORTGET") a <- a |
+      (b & mi_is(mi_raw$DEBT, 1) & mi_is(mi_raw$DEBT1, c(1, 2, 4)))
+    if (v %in% c("MORTAMT_R", "OUTBAL_R"))
+      a <- a & !mi_is(mi_raw$NUMCAT_R, "2-4 Units")
+    if (v == "LOCTYP") a <- a &
+      (mi_is(mi_raw$DEBT1, 3) | mi_code(mi_raw$DEBT1))
+    if (v %in% mi_pay_child) a <- a &
+      (mi_is(mi_raw$REGPAY, 1) | mi_code(mi_raw$REGPAY))
+    if (v %in% c("ADWEBSITE", "ADONLINE", "ADOTHONLINE",
+                 "ADNEWSPAPER", "ADAGENCY", "ADAGENT", "MLS")) {
+      a <- a & (mi_is(mi_raw$ADVERTISE, 1) |
+                mi_code(mi_raw$ADVERTISE))
+      if (v == "ADWEBSITE") a <- a & mi_value(mi_raw$NUMUNITS_R) >= 10
+      if (v == "MLS") a <- a & (mi_is(mi_raw$ADAGENT, 1) |
+                                mi_code(mi_raw$ADAGENT))
+    }
+    if (v %in% c("BROOMS", "RENT", "LEASLNG", "LNGTRMPRV",
+                 "UNITSTAT", "RCONTROLAHS", "OFFSTPARKAHS")) {
+      a[] <- FALSE   # single-unit survey route / structural labels
+    }
+    mi_where[, v] <- (a %in% TRUE) & !mi_fixed[, v]
+  }
+  
+  # `-8` on an isolated Q16/Q17 cost item means the item does not contribute
+  # dollars, but remains -8 in the delivered data. An all--8 Q16 expense vector
+  # with missing total is DIFFERENT: it gets modeled so that a cap rate can be
+  # constructed. The analogous all--8 Q17 vector stays unresolved (non-core).
+  mi_data <- mi_raw
+  for (v in names(mi_raw)) {
+    x <- mi_raw[[v]]
+    if (is.factor(x)) x <- as.character(x)
+    if (is.character(x)) {
+      good <- !mi_code(x) & !is.na(x) &
+        !is.na(suppressWarnings(as.numeric(x)))
+      numeric_like <- sum(good) > 15 && length(unique(x[good])) > 15 &&
+        (sum(good) / max(1L, sum(!mi_code(x) & !is.na(x)))) > 0.45
+      if (numeric_like) x <- mi_value(x)
+      else {
+        x[mi_code(x)] <- NA_character_
+        # Existing cleaning placed descriptive structural-skip labels here;
+        # they are preserved in mi_original, but are not response donors.
+        x[!is.na(x) & !grepl("^[+-]?[0-9]+(\\.[0-9]+)?$", x)] <- NA_character_
+        x <- factor(x)
+      }
+    }
+    if (is.numeric(x)) x[mi_code(x)] <- NA_real_
+    if (v %in% c(mi_op, mi_cp)) {
+      item8 <- mi_code(mi_raw[[v]], "-8")
+      if (v %in% mi_op) item8 <- item8 & !mi_all_op8
+      if (v %in% mi_cp) item8 <- item8 & !mi_all_cp8 & !mi_finance_skip
+      x[item8] <- 0
+    }
+    if (any(mi_fixed[, v])) x[mi_fixed[, v]] <- 0
+    mi_data[[v]] <- x
+  }
+  
+  # Do not pass structurally unfilled columns as predictors: CART and PMM require
+  # complete predictor matrices. Use complete, substantive design/size anchors,
+  # not the CONTROLPUF identifier. Log weight reduces the extreme right tail;
+  # it is a predictor, NOT a substitute for survey weights in subsequent models.
+  mi_data$.mi_logunits <- log1p(mi_value(mi_raw$NUMUNITS_R))
+  mi_data$.mi_strata <- factor(mi_raw$SAMPSTRATA)
+  mi_data$.mi_numcat <- factor(mi_raw$NUMCAT_R)
+  mi_data$.mi_occ <- log1p(pmax(0, mi_value(mi_raw$TRENOC_R)))
+  mi_data$.mi_vac <- log1p(pmax(0, mi_value(mi_raw$TOTRENTVAC)))
+  mi_data$.mi_rent1499 <- log1p(pmax(0, mi_value(mi_raw$RENT1499_R)))
+  mi_data$.mi_logweight <- log1p(mi_value(mi_raw$WEIGHT))
+  mi_anchors <- c(".mi_logunits", ".mi_strata", ".mi_numcat",
+                  ".mi_occ", ".mi_vac", ".mi_rent1499")
+  if (mi_settings$use_log_weight) mi_anchors <- c(mi_anchors, ".mi_logweight")
+  if (anyNA(mi_data[mi_anchors])) stop("One of the complete MI anchors has NA.")
+  
+  # One extra latent amount allows COMMRENT to be derived from its gate:
+  # a property with RECCOMMREN=2 has zero commercial rent; otherwise the amount
+  # is drawn from the observed commercial-rent distribution. This extra column
+  # is a modeling helper and is NOT appended to the delivered RHFS data.
+  mi_data$.mi_commamount <- mi_data$COMMRENT
+  mi_where <- cbind(mi_where, matrix(FALSE, mi_n, ncol(mi_data) - ncol(mi_raw),
+                                 dimnames = list(NULL, setdiff(names(mi_data),
+                                                                names(mi_raw)))))
+  mi_where[, ".mi_commamount"] <- mi_where[, "COMMRENT"]
+  mi_targets <- names(mi_data)[colSums(mi_where) > 0]
+  
+  # Remove unneeded columns from mice's input; they are still available intact
+  # in the completed full-data copies. A one-level response has no statistical
+  # model, so only its explicit observed category is filled provisionally.
+  mi_constant <- list()
+  for (v in mi_targets) {
+    donor <- mi_data[[v]][!is.na(mi_data[[v]])]
+    levels_seen <- unique(as.character(donor))
+    if (!length(levels_seen)) stop("No respondent donor for ", v)
+    if (length(levels_seen) == 1L && !v %in% mi_derived) {
+      mi_data[[v]][mi_where[, v]] <- donor[1L]
+      mi_constant[[v]] <- mi_where[, v]
+      mi_where[, v] <- FALSE
+    }
+  }
+  mi_targets <- names(mi_data)[colSums(mi_where) > 0]
+  # Passive formulas require their source columns EVEN WHEN the source is fully
+  # observed. Keep each such column with method='' if it has no imputation mask.
+  mi_sources <- c("NUMUNITS_R", "TRENOC_R", mi_op, mi_cp,
+                  "RECCOMMREN", "TOTCOLL", "MRKTVAL_R", "OPEX_R",
+                  "CAPEX_R", ".mi_commamount")
+  mi_input <- mi_data[unique(c(mi_targets, mi_anchors, mi_sources))]
+  mi_mask <- mi_where[, names(mi_input), drop = FALSE]
+  mi_methods <- setNames(rep("", ncol(mi_input)), names(mi_input))
+  mi_methods[mi_targets] <- "cart"
+  mi_methods["RCONTROL"] <- "rhfs_rcontrol"
+  mi_methods["RECCOMMREN"] <- "rhfs_recc"
+  # Only ten HELOC respondents answered LOCTYP. Sample their observed codes;
+  # a tree with sixteen predictors is not supported by ten donors.
+  mi_methods["LOCTYP"] <- "sample"
+  
+  # Standard CART retains observed numeric ranges, integer counts, and factor
+  # categories. The rent-control hurdle separates the large zero mass from the
+  # positive (possibly greater-than-NUMUNITS_R) donor counts without truncating.
+  mice.impute.rhfs_rcontrol <- function(y, ry, x, wy = NULL,
+                                       minbucket = 8L, cp = 0.0001, ...) {
+    z <- factor(ifelse(is.na(y), NA_character_,
+                       ifelse(y > 0, "positive", "zero")),
+                levels = c("zero", "positive"))
+    has_control <- mice::mice.impute.cart(z, ry, x, wy,
+                                          minbucket = minbucket, cp = cp, ...)
+    positive <- mice::mice.impute.cart(y, ry & !is.na(y) & y > 0, x, wy,
+                                       minbucket = minbucket, cp = cp, ...)
+    as.numeric(ifelse(as.character(has_control) == "positive", positive, 0))
+  }
+  
+  # When COMMSPACE is modeled as 'no commercial space', the nested gate is
+  # deterministically 'no commercial rent'. COMMSPACE is visited first.
+  mice.impute.rhfs_recc <- function(y, ry, x, wy = NULL,
+                                   minbucket = 8L, cp = 0.0001, ...) {
+    out <- mice::mice.impute.cart(y, ry, x, wy,
+                                  minbucket = minbucket, cp = cp, ...)
+    # The source Rmd stores COMMSPACE as a factor. MICE may dummy-code it as
+    # COMMSPACE2; accept either the factor design or a numeric 1/2 column.
+    if ("COMMSPACE2" %in% colnames(x)) {
+      no_space <- x[wy, "COMMSPACE2"] == 1
+    } else if ("COMMSPACE1" %in% colnames(x)) {
+      no_space <- x[wy, "COMMSPACE1"] == 0
+    } else if ("COMMSPACE" %in% colnames(x)) {
+      no_space <- x[wy, "COMMSPACE"] == 2
     } else {
-      value <- mi_data[[v]] # a one-category deterministic response
+      stop("Missing COMMSPACE predictor in RECCOMMREN")
     }
-    # Gates that mathematically imply a zero or the questionnaire's 'zero
-    # percent' category need no second random draw. This also applies when
-    # the gate itself has just been imputed in the same MICE run.
-    forced <- switch(v,
-      WEEKLNGNUM = mi_is(z_gate$WEEKLNG, 2),
-      CASHDWNAMT = mi_is(z_gate$CASHDWN, 2),
-      NUMOTHPROP = mi_is(z_gate$OWNOTHPROP, 2),
-      NUMOTHUNITS = mi_is(z_gate$OWNOTHPROP, 2),
-      DEBTNUM = mi_is(z_gate$DEBT, 2),
-      PCTFEEWAIV_R = mi_is(z_gate$RNTAPPFEEWAIV, 2),
-      rep(FALSE, mi_n)
-    )
-    forced <- forced & mi_code(mi_raw[[v]])
-    if (any(forced)) {
-      allowed <- allowed | forced
-      value[forced] <- if (v == "PCTFEEWAIV_R") 1 else 0
-    }
-    if (!v %in% mi_core && !v %in% c("CAPEX_R", "CAPEXPU_R"))
-      allowed <- (allowed & mi_applicable(v, z_gate)) | forced
-    if (v %in% c("CAPEX_R", "CAPEXPU_R", mi_cp))
-      allowed <- allowed & !mi_finance_skip
-    rows <- which(allowed)
-    if (length(rows)) {
-      if (anyNA(value[rows])) stop("MICE left eligible cells missing in ", v)
-      full[[v]] <- mi_assign(full[[v]], mi_rows[rows], value[rows])
-    }
-    # Later questions must use the DELIVERED parent. A provisional MICE year
-    # can be restored to -9 after HOWACQ is completed; its CASHDWN child must
-    # then keep its original skip code too.
-    z_gate[[v]] <- full[[v]][mi_rows]
+    out[no_space] <- if (is.factor(y)) "2" else 2
+    out
   }
-  filled_cash <- mi_code(mi_raw$CASHDWN) &
-    !mi_code(full$CASHDWN[mi_rows])
-  if (any(filled_cash & !mi_is(full$YRPROPACQ_R[mi_rows], 1:2)))
-    stop("Completed CASHDWN contradicts completed acquisition-year gate")
-  if (any(mi_code(full$CAPRATE_R[mi_rows])) ||
-      any(mi_code(full$RCONTROL[mi_rows]))) {
-    stop("Ordinary multi-unit CAPRATE_R/RCONTROL remained missing in set ", j)
+  
+  mi_op_formula <- paste0("~I(", paste0("pmax(", mi_op, ", 0)",
+                                    collapse = " + "), ")")
+  mi_cp_formula <- paste0("~I(", paste0("pmax(", mi_cp, ", 0)",
+                                    collapse = " + "), ")")
+  mi_passive <- c(
+    COMMRENT = "~I(ifelse(as.character(RECCOMMREN) == '2', 0, .mi_commamount))",
+    OPEX_R = mi_op_formula,
+    CAPRATE_R = "~I(round((TOTCOLL + COMMRENT - OPEX_R) / MRKTVAL_R, 4))",
+    MRKTVALPU_R = "~I(round(MRKTVAL_R / NUMUNITS_R, 4))",
+    MRENTRCTS_R = "~I(round(TOTCOLL / NUMUNITS_R / 12, 4))",
+    OPEXPU_R = "~I(round(OPEX_R / NUMUNITS_R, 4))",
+    TRENTRCTPV_R = "~I(round((TOTCOLL + COMMRENT) / MRKTVAL_R, 4))",
+    CAPEX_R = mi_cp_formula,
+    CAPEXPU_R = "~I(round(CAPEX_R / NUMUNITS_R, 4))"
+  )
+  mi_methods[intersect(names(mi_passive), mi_targets)] <-
+    mi_passive[intersect(names(mi_passive), mi_targets)]
+  
+  mi_predictors <- matrix(0L, ncol(mi_input), ncol(mi_input),
+                          dimnames = list(names(mi_input), names(mi_input)))
+  for (v in mi_targets) mi_predictors[v, mi_anchors] <- 1L
+  # The primary variables are imputed for EVERY ordinary multi-unit row, so
+  # they may safely become joint predictors once initialized by mice.
+  mi_fin_predict <- c("RCONTROL", "TOTCOLL", "MRKTVAL_R")
+  for (v in setdiff(mi_targets, c("CAPRATE_R", "OPEX_R", "CAPEX_R"))) {
+    p <- intersect(mi_fin_predict, names(mi_input))
+    mi_predictors[v, setdiff(p, v)] <- 1L
   }
-  if (any(!is.finite(mi_value(full$CAPRATE_R[mi_rows]))))
-    stop("A computed cap rate is not finite in set ", j)
-  if (any(mi_value(full$RCONTROL[mi_rows]) < 0))
-    stop("A rent-control count became negative in set ", j)
-  cap_missing <- mi_code(mi_raw$CAPRATE_R)
-  ca <- full[mi_rows[cap_missing], , drop = FALSE]
-  cap_check <- round((mi_value(ca$TOTCOLL) + mi_value(ca$COMMRENT) -
-                        mi_value(ca$OPEX_R)) / mi_value(ca$MRKTVAL_R), 4)
-  if (anyNA(cap_check) || any(abs(mi_value(ca$CAPRATE_R) - cap_check) > 1e-8))
-    stop("An imputed cap rate differs from its completed components in set ", j)
-  op_missing <- mi_code(mi_raw$OPEX_R)
-  op_completed <- sapply(full[mi_rows[op_missing], mi_op, drop = FALSE],
-                         mi_value)
-  if (anyNA(op_completed) ||
-      any(abs(mi_value(full$OPEX_R[mi_rows[op_missing]]) -
-              rowSums(pmax(op_completed, 0))) > 1e-7))
-    stop("An imputed operating total differs from its components in set ", j)
-  for (v in names(mi_original)) {
-    observed <- !mi_code(mi_original[[v]]) & !is.na(mi_original[[v]])
-    if (!mi_same(full[[v]][observed], mi_original[[v]][observed])) {
-      stop("Observed cells were changed in ", v, " (set ", j, ")")
-    }
-    if (!mi_same(full[[v]][!mi_multi], mi_original[[v]][!mi_multi])) {
-      stop("Single-unit cells were changed in ", v, " (set ", j, ")")
+  if ("RCONTROL" %in% mi_targets && "CAPRATE_R" %in% mi_targets)
+    mi_predictors["RCONTROL", "CAPRATE_R"] <- 1L
+  if (".mi_commamount" %in% mi_targets && "RECCOMMREN" %in% mi_targets)
+    mi_predictors[".mi_commamount", "RECCOMMREN"] <- 1L
+  if ("RECCOMMREN" %in% mi_targets && "COMMSPACE" %in% mi_targets)
+    mi_predictors["RECCOMMREN", "COMMSPACE"] <- 1L
+  diag(mi_predictors) <- 0L
+  mi_predictors[intersect(names(mi_passive), rownames(mi_predictors)), ] <- 0L
+  mi_predictors["LOCTYP", ] <- 0L
+  
+  mi_order <- c("COMMSPACE", "RECCOMMREN", ".mi_commamount", "COMMRENT",
+                "TOTCOLL", "MRKTVAL_R", mi_op, "OPEX_R", "CAPRATE_R",
+                "RCONTROL", mi_cp, "CAPEX_R", "MRKTVALPU_R",
+                "MRENTRCTS_R", "OPEXPU_R", "TRENTRCTPV_R", "CAPEXPU_R")
+  mi_visit <- c(intersect(mi_order, mi_targets), setdiff(mi_targets, mi_order))
+  stopifnot(length(mi_visit) == length(unique(mi_visit)),
+            setequal(mi_visit, mi_targets),
+            all(colnames(mi_input) == colnames(mi_mask)))
+  
+  # Exactly ONE final futuremice() run. There is no call to srvyr here.
+  # Evaluate the arguments here so worker sessions do not need caller variables.
+  ignore_vec <- as.character(mi_raw$CONTROLPUF) == "103884"
+  rhfsMultiUnitMids <- do.call(mice::futuremice, list(
+    data = mi_input,
+    m = mi_settings$m,
+    n.core = mi_settings$n_core,
+    parallelseed = mi_settings$seed,
+    globals = list(mice.impute.rhfs_rcontrol = mice.impute.rhfs_rcontrol,
+                   mice.impute.rhfs_recc = mice.impute.rhfs_recc),
+    maxit = mi_settings$maxit,
+    method = mi_methods,
+    where = mi_mask,
+    predictorMatrix = mi_predictors,
+    visitSequence = mi_visit,
+    minbucket = mi_settings$cart_minbucket,
+    cp = mi_settings$cart_cp,
+    ignore = ignore_vec
+  ))
+  
+  # The 26 missing rent-bin columns share the same 72 rows. RENT1499_R is
+  # ALREADY OBSERVED on those rows. Independently drawn rent bins can invent
+  # an impossible mix; replace their MICE draws with a jointly sampled complete
+  # respondent profile, conditional on size, occupied units, and observed rent
+  # bin 1499. The four bedroom counts (24 jointly missing rows) use the same
+  # principle. These replacements update mids$imp itself, so mice::complete()
+  # and the exported full data sets agree. No observed cell is changed. Four
+  # target rows already have observed RENT1499_R greater than NUMUNITS_R; no
+  # profile can repair that conflict while preserving the observed count.
+  mi_profile_groups <- list(
+    rent = intersect(grep("^RENT.*_R$", names(mi_raw), value = TRUE),
+                     mi_targets),
+    bedroom = intersect(c("BED0_R", "BED1_R", "BED2_R", "BED3_R"),
+                          mi_targets)
+  )
+  mi_profile_groups$rent <- setdiff(mi_profile_groups$rent, "RENT1499_R")
+  set.seed(mi_settings$seed + 1L)
+  for (group_name in names(mi_profile_groups)) {
+    fields <- mi_profile_groups[[group_name]]
+    if (length(fields) < 2L) next
+    target <- which(rowSums(mi_mask[, fields, drop = FALSE]) > 0L)
+    donors <- which(rowSums(vapply(mi_raw[fields], mi_code,
+                                 logical(mi_n))) == 0L)
+    if (!length(target) || !length(donors)) next
+    for (j in seq_len(mi_settings$m)) {
+      for (r in target) {
+        # Unlike matching exactly on an extreme unit count, logarithmic
+        # distances retain a feasible donor pool across property sizes.
+        pool <- donors
+        if (group_name == "bedroom") {
+          bed_sums <- rowSums(sapply(mi_raw[fields], mi_value)[pool,
+                                                     , drop = FALSE])
+          same_size <- mi_value(mi_raw$NUMUNITS_R[pool]) ==
+            mi_value(mi_raw$NUMUNITS_R[r]) &
+            bed_sums == mi_value(mi_raw$NUMUNITS_R[r])
+          if (any(same_size)) pool <- pool[same_size]
+        }
+        d <- 2 * abs(log1p(mi_value(mi_raw$NUMUNITS_R[pool])) -
+                     log1p(mi_value(mi_raw$NUMUNITS_R[r]))) +
+          abs(log1p(pmax(0, mi_value(mi_raw$TRENOC_R[pool]))) -
+              log1p(pmax(0, mi_value(mi_raw$TRENOC_R[r]))))
+        if (group_name == "rent") {
+          d <- d + 3 * abs(log1p(mi_value(mi_raw$RENT1499_R[pool])) -
+                           log1p(mi_value(mi_raw$RENT1499_R[r])))
+          known_bin <- mi_value(mi_raw$RENT1499_R[r])
+          other_counts <- rowSums(sapply(mi_raw[fields], mi_value)[pool,
+                                                 , drop = FALSE])
+          feasible <- (other_counts + known_bin <=
+                       mi_value(mi_raw$NUMUNITS_R[r]))
+          if (any(feasible)) d[!feasible] <- Inf
+        }
+        candidate <- pool[head(order(d), mi_settings$profile_donors)]
+        candidate <- candidate[is.finite(d[match(candidate, pool)])]
+        if (!length(candidate)) stop("No coherent ", group_name,
+                                     " donor for row ", r)
+        selected <- candidate[sample.int(length(candidate), 1L)]
+        for (v in fields) {
+          if (!mi_mask[r, v]) next
+          ix <- match(as.character(r), rownames(rhfsMultiUnitMids$imp[[v]]))
+          if (is.na(ix)) stop("MIDS row alignment failed for ", v, " row ", r)
+          rhfsMultiUnitMids$imp[[v]][ix, j] <- mi_raw[[v]][selected]
+        }
+      }
     }
   }
-  rhfsCompleted[[j]] <- full
+  
+  # Recheck applicability against each COMPLETED gate. Restore original skip
+  # codes for conditional children whose gate now says 'not asked'. The two
+  # principal outcomes and the four cap-rate inputs are never restored here.
+  mi_applicable <- function(v, z) {
+    n <- nrow(z)
+    yes <- rep(TRUE, n)
+    known <- function(w, values) mi_is(z[[w]], values)
+    if (v %in% mi_pay) yes <- mi_value(z$TRENOC_R) > 0
+    if (v == "HRSMNGMNT") yes <- known("MNGMNT", 1)
+    if (v %in% c("YRPROPACQ_R", "PURPRICE_R")) yes <- known("HOWACQ", 3)
+    if (v == "CASHDWN") yes <- known("YRPROPACQ_R", 1:2)
+    if (v == "CASHDWNAMT") yes <- known("CASHDWN", 1)
+    if (v == "WEEKLNGNUM") yes <- known("WEEKLNG", 1)
+    if (v == "NORNTAPPFEE") yes <- known("RNTAPPFEE_R", 1)
+    if (v == "RNTAPPFEEWAIV") yes <- mi_value(z$RNTAPPFEE_R) > 1
+    if (v == "PCTFEEWAIV_R") yes <- known("RNTAPPFEEWAIV", 1:2)
+    if (v == "CONCSSNUM") yes <- known("CONCSS", 1:4)
+    if (v == "YRPROPREHAB_R") yes <- known("HOWACQ", 2)
+    if (v == "RECCOMMREN") yes <- known("COMMSPACE", 1)
+    if (v %in% c("NUMOTHPROP", "NUMOTHUNITS")) yes <- known("OWNOTHPROP", 1)
+    if (v == "WHYNOMRT") yes <- known("DEBT", 2)
+    if (v %in% mi_debt_child) yes <- known("DEBT", 1)
+    if (v %in% c("MORTAMT_R", "OUTBAL_R"))
+      yes <- yes & !known("NUMCAT_R", "2-4 Units")
+    if (v == "LOCTYP") yes <- yes & known("DEBT1", 3)
+    if (v %in% mi_pay_child) yes <- yes & known("REGPAY", 1)
+    if (v %in% c("ADWEBSITE", "ADONLINE", "ADOTHONLINE",
+                 "ADNEWSPAPER", "ADAGENCY", "ADAGENT", "MLS"))
+      yes <- known("ADVERTISE", 1)
+    if (v == "ADWEBSITE") yes <- yes & mi_value(z$NUMUNITS_R) >= 10
+    if (v == "MLS") yes <- yes & known("ADAGENT", 1)
+    yes %in% TRUE
+  }
+  
+  # Assign to original class where possible, including existing factor columns
+  # with numeric response levels AND descriptive labels. No donor ever becomes a
+  # new explanatory structural label.
+  mi_assign <- function(x, positions, values) {
+    if (!length(positions)) return(x)
+    if (is.factor(x)) {
+      out <- as.character(x)
+      out[positions] <- as.character(values)
+      return(factor(out, levels = unique(c(levels(x), out[positions]))))
+    }
+    if (is.character(x)) {
+      x[positions] <- as.character(values)
+      return(x)
+    }
+    x[positions] <- as.numeric(as.character(values))
+    x
+  }
+  
+  # Compare numeric cells as numbers: as.character() can format an unchanged
+  # integer differently after an imputed value changes its column's storage.
+  mi_same <- function(x, y) {
+    if (is.numeric(x) && is.numeric(y))
+      return(identical(as.numeric(x), as.numeric(y)))
+    identical(as.character(x), as.character(y))
+  }
+  
+  rhfsCompleted <- vector("list", mi_settings$m)
+  for (j in seq_len(mi_settings$m)) {
+    z <- mice::complete(rhfsMultiUnitMids, action = j)
+    z_gate <- mi_raw
+    for (w in intersect(names(z_gate), names(z))) z_gate[[w]] <- z[[w]]
+    for (w in intersect(names(z_gate), names(mi_constant)))
+      z_gate[[w]] <- mi_data[[w]]
+    full <- mi_original
+    for (v in names(mi_raw)) {
+      allowed <- mi_where[, v] | mi_fixed[, v]
+      if (v %in% names(mi_constant)) allowed <- allowed | mi_constant[[v]]
+      if (!any(allowed)) {
+        z_gate[[v]] <- full[[v]][mi_rows]
+        next
+      }
+      if (v %in% names(mi_input)) {
+        value <- z[[v]]
+      } else {
+        value <- mi_data[[v]] # a one-category deterministic response
+      }
+      # Gates that mathematically imply a zero or the questionnaire's 'zero
+      # percent' category need no second random draw. This also applies when
+      # the gate itself has just been imputed in the same MICE run.
+      forced <- switch(v,
+        WEEKLNGNUM = mi_is(z_gate$WEEKLNG, 2),
+        CASHDWNAMT = mi_is(z_gate$CASHDWN, 2),
+        NUMOTHPROP = mi_is(z_gate$OWNOTHPROP, 2),
+        NUMOTHUNITS = mi_is(z_gate$OWNOTHPROP, 2),
+        DEBTNUM = mi_is(z_gate$DEBT, 2),
+        PCTFEEWAIV_R = mi_is(z_gate$RNTAPPFEEWAIV, 2),
+        rep(FALSE, mi_n)
+      )
+      forced <- forced & mi_code(mi_raw[[v]])
+      if (any(forced)) {
+        allowed <- allowed | forced
+        value[forced] <- if (v == "PCTFEEWAIV_R") 1 else 0
+      }
+      if (!v %in% mi_core && !v %in% c("CAPEX_R", "CAPEXPU_R"))
+        allowed <- (allowed & mi_applicable(v, z_gate)) | forced
+      if (v %in% c("CAPEX_R", "CAPEXPU_R", mi_cp))
+        allowed <- allowed & !mi_finance_skip
+      rows <- which(allowed)
+      if (length(rows)) {
+        if (anyNA(value[rows])) stop("MICE left eligible cells missing in ", v)
+        full[[v]] <- mi_assign(full[[v]], mi_rows[rows], value[rows])
+      }
+      # Later questions must use the DELIVERED parent. A provisional MICE year
+      # can be restored to -9 after HOWACQ is completed; its CASHDWN child must
+      # then keep its original skip code too.
+      z_gate[[v]] <- full[[v]][mi_rows]
+    }
+    filled_cash <- mi_code(mi_raw$CASHDWN) &
+      !mi_code(full$CASHDWN[mi_rows])
+    if (any(filled_cash & !mi_is(full$YRPROPACQ_R[mi_rows], 1:2)))
+      stop("Completed CASHDWN contradicts completed acquisition-year gate")
+    if (any(mi_code(full$CAPRATE_R[mi_rows])) ||
+        any(mi_code(full$RCONTROL[mi_rows]))) {
+      stop("Ordinary multi-unit CAPRATE_R/RCONTROL remained missing in set ", j)
+    }
+    if (any(!is.finite(mi_value(full$CAPRATE_R[mi_rows]))))
+      stop("A computed cap rate is not finite in set ", j)
+    if (any(mi_value(full$RCONTROL[mi_rows]) < 0))
+      stop("A rent-control count became negative in set ", j)
+    cap_missing <- mi_code(mi_raw$CAPRATE_R)
+    ca <- full[mi_rows[cap_missing], , drop = FALSE]
+    cap_check <- round((mi_value(ca$TOTCOLL) + mi_value(ca$COMMRENT) -
+                          mi_value(ca$OPEX_R)) / mi_value(ca$MRKTVAL_R), 4)
+    if (anyNA(cap_check) || any(abs(mi_value(ca$CAPRATE_R) - cap_check) > 1e-8))
+      stop("An imputed cap rate differs from its completed components in set ", j)
+    op_missing <- mi_code(mi_raw$OPEX_R)
+    op_completed <- sapply(full[mi_rows[op_missing], mi_op, drop = FALSE],
+                           mi_value)
+    if (anyNA(op_completed) ||
+        any(abs(mi_value(full$OPEX_R[mi_rows[op_missing]]) -
+                rowSums(pmax(op_completed, 0))) > 1e-7))
+      stop("An imputed operating total differs from its components in set ", j)
+    for (v in names(mi_original)) {
+      observed <- !mi_code(mi_original[[v]]) & !is.na(mi_original[[v]])
+      if (!mi_same(full[[v]][observed], mi_original[[v]][observed])) {
+        stop("Observed cells were changed in ", v, " (set ", j, ")")
+      }
+      if (!mi_same(full[[v]][!mi_multi], mi_original[[v]][!mi_multi])) {
+        stop("Single-unit cells were changed in ", v, " (set ", j, ")")
+      }
+    }
+    rhfsCompleted[[j]] <- full
+  }
+  
+  rhfsMIsettings <- list(
+    knobs = mi_settings, method = rhfsMultiUnitMids$method,
+    predictorMatrix = rhfsMultiUnitMids$predictorMatrix,
+    where = rhfsMultiUnitMids$where,
+    visitSequence = rhfsMultiUnitMids$visitSequence,
+    modeled_rows = mi_rows,
+    excluded_limited_rows = which(mi_multi & mi_limited)
+  )
+  # Remaining -8/-9 codes have these documented reasons:
+  # single-unit-only RENT/BROOMS; genuine answered 'not applicable' expense
+  # items; nested branches after an imputed no-answer gate; incomplete 2023
+  # capital-expense blocks without adequate source information; and other
+  # item-level -8 values for which applicability cannot be established. Some
+  # original -8 MLS and CASHDWNAMT cells become eligible only after their
+  # parent gates are imputed; this original where mask did not model those
+  # additional cells. WHYNOMRT in partial interviews and PUF-derived DEBTSERV
+  # also remain unresolved. Assisted-living/military limited interviews are
+  # excluded because their ordinary questionnaire was not administered and, for
+  # assisted living, the methodology says financial questions make little sense.
+  # These values remain available for review in the completed data sets.
+  # Attach the original replicate-weight columns to any completed copy for
+  # future survey analyses. This prepares data only; no survey design is built.
+  rhfsMIwithRepweights <- function(j = 1L) {
+    if (length(j) != 1L || is.na(j) || j < 1L || j > length(rhfsCompleted))
+      stop("Choose an imputation number between 1 and ", length(rhfsCompleted))
+    ids <- match(rhfsCompleted[[j]]$CONTROLPUF, rhfs.original$CONTROLPUF)
+    if (anyNA(ids) || anyDuplicated(rhfs.original$CONTROLPUF))
+      stop("CONTROLPUF cannot uniquely join original replicate weights")
+    repnames <- grep("^REPWGT", names(rhfs.original), value = TRUE)
+    if (!length(repnames)) stop("No REPWGT columns found in rhfs.original")
+    cbind(rhfsCompleted[[j]], rhfs.original[ids, repnames, drop = FALSE])
+  }
+  
+  
+  # Trace Graphs
+  plot(rhfsMultiUnitMids, c("CAPRATE_R", "RCONTROL"))
+  plot(rhfsMultiUnitMids, c("TOTCOLL", "MRKTVAL_R", "OPEX_R"))
+  
+  # Exporting mice completed datasets
+  lapply(seq_along(rhfsCompleted), function(i) {
+    write.csv(rhfsCompleted[[i]], file = paste0("rhfsCompleted_", i, ".csv"), row.names = FALSE)
+  })
+  
+  # Saves important results
+  saveRDS(rhfsCompleted, "rhfsCompleted.rds")
+  saveRDS(rhfsMultiUnitMids, "rhfsMultiUnitMids.rds")
+} else{
+  rhfsCompleted <- readRDS("rhfsCompleted.rds")
+  rhfsMultiUnitMids <- readRDS("rhfsMultiUnitMids.rds")
 }
-
-rhfsMIsettings <- list(
-  knobs = mi_settings, method = rhfsMultiUnitMids$method,
-  predictorMatrix = rhfsMultiUnitMids$predictorMatrix,
-  where = rhfsMultiUnitMids$where,
-  visitSequence = rhfsMultiUnitMids$visitSequence,
-  modeled_rows = mi_rows,
-  excluded_limited_rows = which(mi_multi & mi_limited)
-)
-# Remaining -8/-9 codes have these documented reasons:
-# single-unit-only RENT/BROOMS; genuine answered 'not applicable' expense
-# items; nested branches after an imputed no-answer gate; incomplete 2023
-# capital-expense blocks without adequate source information; and other
-# item-level -8 values for which applicability cannot be established. Some
-# original -8 MLS and CASHDWNAMT cells become eligible only after their
-# parent gates are imputed; this original where mask did not model those
-# additional cells. WHYNOMRT in partial interviews and PUF-derived DEBTSERV
-# also remain unresolved. Assisted-living/military limited interviews are
-# excluded because their ordinary questionnaire was not administered and, for
-# assisted living, the methodology says financial questions make little sense.
-# These values remain available for review in the completed data sets.
-# Attach the original replicate-weight columns to any completed copy for
-# future survey analyses. This prepares data only; no survey design is built.
-rhfsMIwithRepweights <- function(j = 1L) {
-  if (length(j) != 1L || is.na(j) || j < 1L || j > length(rhfsCompleted))
-    stop("Choose an imputation number between 1 and ", length(rhfsCompleted))
-  ids <- match(rhfsCompleted[[j]]$CONTROLPUF, rhfs.original$CONTROLPUF)
-  if (anyNA(ids) || anyDuplicated(rhfs.original$CONTROLPUF))
-    stop("CONTROLPUF cannot uniquely join original replicate weights")
-  repnames <- grep("^REPWGT", names(rhfs.original), value = TRUE)
-  if (!length(repnames)) stop("No REPWGT columns found in rhfs.original")
-  cbind(rhfsCompleted[[j]], rhfs.original[ids, repnames, drop = FALSE])
-}
-
-
-# Trace Graphs
-plot(rhfsMultiUnitMids, c("CAPRATE_R", "RCONTROL"))
-plot(rhfsMultiUnitMids, c("TOTCOLL", "MRKTVAL_R", "OPEX_R"))
-
-# Exporting mice completed datasets
-lapply(seq_along(rhfsCompleted), function(i) {
-  write.csv(rhfsCompleted[[i]], file = paste0("rhfsCompleted_", i, ".csv"), row.names = FALSE)
-})
 ```
-
 
 ```{r Survey Data Setup}
 # Brings back all of the columns that were dropped for convenience at the
@@ -1511,6 +1518,7 @@ df |>
   )
 
 
+# Same as above, but for the imputed versions of the dataset
 rhfs.imputed.all <- lapply(rhfsCompleted, \(x)
   x |>
     left_join(
