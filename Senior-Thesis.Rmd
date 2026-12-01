@@ -141,682 +141,686 @@ missingvalues <- function(df) {
   )
 }
 
-# Makes View(rhfs) much more productive.
-rhfs <- rhfs.original |> 
-  select(-starts_with("REPWGT"),
-         # J flag variables mark values that were manually reviewed; note that
-         # they may become relevant if outliers are under scrutiny.
-         -starts_with("J"),
-         # Poorly documented variable with 99.5% of its values missing
-         -WEEKLNGPCT
-         )
-
-
-# Handling known Trivially Missing values
-# Certain values in the columns below can only exist if REGPAY is 1, so -9 is 
-# wrongly assigned to the corresponding REGPAY values.
-trivially.missing.regpay <- rhfs |> 
-  mutate(id = row_number()) |> 
-  filter( 
-    REGPAY == -9 & 
-      # In a given observation, if any of these columns contain a value other than
-      # -8 or -9 return True.
-      if_any(c(PMTAMT_R, PMTFREQ, RPIPRIN, RPIPRPINS, RPIPMI, RPIPRPTAX), \(x) !x %in% c(-8, -9))
-    ) |>
-  select(id, REGPAY, PMTAMT_R, PMTFREQ, RPIPRIN, RPIPRPINS, RPIPMI, RPIPRPTAX) |> 
-  pull(id)
-
-rhfs$REGPAY[trivially.missing.regpay] <- 1
-
-
-trivially.missing.ownothprop <- rhfs |> 
-  mutate(id = row_number()) |> 
-  filter( 
-    OWNOTHPROP == -9 & 
-      if_any(c(NUMOTHPROP, NUMOTHUNITS), \(x) !x %in% c(-8, -9))
-    ) |>
-  select(id, NUMOTHPROP, NUMOTHUNITS) |> 
-  pull(id)
-
-rhfs$OWNOTHPROP[trivially.missing.ownothprop] <- 1
-
-
-trivially.missing.rntappfeewaiv <- rhfs |> 
-  mutate(id = row_number()) |> 
-  filter( 
-    RNTAPPFEEWAIV == -9 & 
-      if_any(c(PCTFEEWAIV_R), \(x) !x %in% c(-8, -9))
-    ) |>
-  select(id, PCTFEEWAIV_R) |> 
-  pull(id)
-
-rhfs$RNTAPPFEEWAIV[trivially.missing.rntappfeewaiv] <- 1
-
-
-# Total rental receipts as a percent of property value (TRENTRCTPV_R) is
-# calculated with (TOTCOLL + COMMRENT) / MRKTVAL. If COMMSPACE = 2, then
-# COMMRENT = 0, so TRENTRCTPV_R = TOTCOLL / MRKTVAL as derived below.
-trivially.missing.trentrctpv_r <- rhfs |> 
-  mutate(id = row_number()) |> 
-  select(id, TRENTRCTPV_R, COMMSPACE, COMMRENT, RECCOMMREN, TOTCOLL, MRKTVAL_R) |> 
-  filter(TRENTRCTPV_R == -8 & COMMSPACE == 2 & 
-      if_all(c(TOTCOLL, MRKTVAL_R), \(x) !x %in% c(-8, -9))
-    ) |> 
-  pull(id)
-
-rhfs$TRENTRCTPV_R[trivially.missing.trentrctpv_r] <-
-  rhfs$TOTCOLL[trivially.missing.trentrctpv_r] /
-  rhfs$MRKTVAL_R[trivially.missing.trentrctpv_r]
-
-
-# When CASHDWN is 2, CASHDWNAMT is indeed always -9
-rhfs |> 
-  mutate(id = row_number()) |> 
-  select(id, CASHDWN, CASHDWNAMT) |> 
-  filter(CASHDWN == 2 & CASHDWNAMT != -9)
-
-# If a CASHDWN payment wasn't made, then the CASHDWNAMT should be 0
-rhfs$CASHDWNAMT <- ifelse(rhfs$CASHDWN == 2, 0, rhfs$CASHDWNAMT)
-
-
-# Same idea as with CASHDWN/CASHDWNAMT
-rhfs |> 
-  mutate(id = row_number()) |> 
-  select(id, WEEKLNG, WEEKLNGNUM) |> 
-  filter(WEEKLNG == 2 & WEEKLNGNUM != -9)
-
-# If no units are offered for daily/weekly rental, then WEEKLNGNUM (the count
-# of those that are offered) should be 0
-rhfs$WEEKLNGNUM <- ifelse(rhfs$WEEKLNG == 2, 0, rhfs$WEEKLNGNUM)
-
-
-# WEEKLNG and WEEKLNGNUM (daily/weekly rental availability variables) are -8
-# when NUMUNITS != 1. For 7 of these properties, LEASLNG = 3 (lease length for
-# single-units is weekly) implies that WEEKLNG and WEEKLNGNUM are 1.
-weekly_targets <- rhfs |>
-  mutate(row = row_number()) |>
-  filter(NUMUNITS_R == 1, LEASLNG == "3") |>
-  select(row, LEASLNG, WEEKLNG, WEEKLNGNUM)
-
-rhfs <- rhfs |>
-  mutate(
-    WEEKLNG = replace(WEEKLNG, weekly_targets$row, "1"),
-    WEEKLNGNUM = replace(WEEKLNGNUM, weekly_targets$row, 1)
-  )
-
-
-# Viewing targets for imputation
-rhfs |> 
-  mutate(id = row_number()) |> 
-  select(COMMSPACE, COMMRENT, RECCOMMREN) |> 
-  filter(COMMSPACE == 2)
-
-# If there is no commercial space on this property, then the property did not
-# receive any rental income from a commercial use of the property.
-rhfs$RECCOMMREN[rhfs$COMMSPACE == 2] <- "2"
-rhfs$COMMRENT <- ifelse(rhfs$COMMSPACE == 2, 0, rhfs$COMMRENT)
-
-
-rhfs |> 
-  mutate(id = row_number()) |> 
-  select(RECCOMMREN, COMMRENT) |> 
-  filter(RECCOMMREN == 2) |> 
-  summarize(
-    n(), 
-    .by = COMMRENT
-  )
-
-# If commercial rent was not received, then commercial rent should be 0
-rhfs$COMMRENT <- ifelse(rhfs$RECCOMMREN == 2, 0, rhfs$COMMRENT)
-
-
-# More informative than "-8"
-rhfs <- rhfs |> 
-  mutate(
-    UNITSTAT = fct_recode(
-      UNITSTAT, 
-      "Not a single unit" = "-8"
+if (!file.exists("rhfs.rds")) {
+  # Makes View(rhfs) much more productive.
+  rhfs <- rhfs.original |> 
+    select(-starts_with("REPWGT"),
+           # J flag variables mark values that were manually reviewed; note that
+           # they may become relevant if outliers are under scrutiny.
+           -starts_with("J"),
+           # Poorly documented variable with 99.5% of its values missing
+           -WEEKLNGPCT
+           )
+  
+  
+  # Handling known Trivially Missing values
+  # Certain values in the columns below can only exist if REGPAY is 1, so -9 is 
+  # wrongly assigned to the corresponding REGPAY values.
+  trivially.missing.regpay <- rhfs |> 
+    mutate(id = row_number()) |> 
+    filter( 
+      REGPAY == -9 & 
+        # In a given observation, if any of these columns contain a value other than
+        # -8 or -9 return True.
+        if_any(c(PMTAMT_R, PMTFREQ, RPIPRIN, RPIPRPINS, RPIPMI, RPIPRPTAX), \(x) !x %in% c(-8, -9))
+      ) |>
+    select(id, REGPAY, PMTAMT_R, PMTFREQ, RPIPRIN, RPIPRPINS, RPIPMI, RPIPRPTAX) |> 
+    pull(id)
+  
+  rhfs$REGPAY[trivially.missing.regpay] <- 1
+  
+  
+  trivially.missing.ownothprop <- rhfs |> 
+    mutate(id = row_number()) |> 
+    filter( 
+      OWNOTHPROP == -9 & 
+        if_any(c(NUMOTHPROP, NUMOTHUNITS), \(x) !x %in% c(-8, -9))
+      ) |>
+    select(id, NUMOTHPROP, NUMOTHUNITS) |> 
+    pull(id)
+  
+  rhfs$OWNOTHPROP[trivially.missing.ownothprop] <- 1
+  
+  
+  trivially.missing.rntappfeewaiv <- rhfs |> 
+    mutate(id = row_number()) |> 
+    filter( 
+      RNTAPPFEEWAIV == -9 & 
+        if_any(c(PCTFEEWAIV_R), \(x) !x %in% c(-8, -9))
+      ) |>
+    select(id, PCTFEEWAIV_R) |> 
+    pull(id)
+  
+  rhfs$RNTAPPFEEWAIV[trivially.missing.rntappfeewaiv] <- 1
+  
+  
+  # Total rental receipts as a percent of property value (TRENTRCTPV_R) is
+  # calculated with (TOTCOLL + COMMRENT) / MRKTVAL. If COMMSPACE = 2, then
+  # COMMRENT = 0, so TRENTRCTPV_R = TOTCOLL / MRKTVAL as derived below.
+  trivially.missing.trentrctpv_r <- rhfs |> 
+    mutate(id = row_number()) |> 
+    select(id, TRENTRCTPV_R, COMMSPACE, COMMRENT, RECCOMMREN, TOTCOLL, MRKTVAL_R) |> 
+    filter(TRENTRCTPV_R == -8 & COMMSPACE == 2 & 
+        if_all(c(TOTCOLL, MRKTVAL_R), \(x) !x %in% c(-8, -9))
+      ) |> 
+    pull(id)
+  
+  rhfs$TRENTRCTPV_R[trivially.missing.trentrctpv_r] <-
+    rhfs$TOTCOLL[trivially.missing.trentrctpv_r] /
+    rhfs$MRKTVAL_R[trivially.missing.trentrctpv_r]
+  
+  
+  # When CASHDWN is 2, CASHDWNAMT is indeed always -9
+  rhfs |> 
+    mutate(id = row_number()) |> 
+    select(id, CASHDWN, CASHDWNAMT) |> 
+    filter(CASHDWN == 2 & CASHDWNAMT != -9)
+  
+  # If a CASHDWN payment wasn't made, then the CASHDWNAMT should be 0
+  rhfs$CASHDWNAMT <- ifelse(rhfs$CASHDWN == 2, 0, rhfs$CASHDWNAMT)
+  
+  
+  # Same idea as with CASHDWN/CASHDWNAMT
+  rhfs |> 
+    mutate(id = row_number()) |> 
+    select(id, WEEKLNG, WEEKLNGNUM) |> 
+    filter(WEEKLNG == 2 & WEEKLNGNUM != -9)
+  
+  # If no units are offered for daily/weekly rental, then WEEKLNGNUM (the count
+  # of those that are offered) should be 0
+  rhfs$WEEKLNGNUM <- ifelse(rhfs$WEEKLNG == 2, 0, rhfs$WEEKLNGNUM)
+  
+  
+  # WEEKLNG and WEEKLNGNUM (daily/weekly rental availability variables) are -8
+  # when NUMUNITS != 1. For 7 of these properties, LEASLNG = 3 (lease length for
+  # single-units is weekly) implies that WEEKLNG and WEEKLNGNUM are 1.
+  weekly_targets <- rhfs |>
+    mutate(row = row_number()) |>
+    filter(NUMUNITS_R == 1, LEASLNG == "3") |>
+    select(row, LEASLNG, WEEKLNG, WEEKLNGNUM)
+  
+  rhfs <- rhfs |>
+    mutate(
+      WEEKLNG = replace(WEEKLNG, weekly_targets$row, "1"),
+      WEEKLNGNUM = replace(WEEKLNGNUM, weekly_targets$row, 1)
     )
-  )
-
-
-# TOTRENTVAC's (total units for rent or vacant-for rent) 377 missing values are
-# due to them being outside its universe of NUMUNITS >= 2. UNITSTAT (status of
-# single unit) indicates that all of these values are rented or vacant for rent,
-# pointing towards the idea that the 377 missing values should have a TOTRENTVAC
-# of 1.
-table(rhfs$TOTRENTVAC)
-table(rhfs$UNITSTAT)
-rhfs$TOTRENTVAC <- ifelse(rhfs$TOTRENTVAC == -9, 1, rhfs$TOTRENTVAC)
-
-
-# Reverse engineering TOTRENTVAC indicates that it is constructed by NUMUNITS - 
-# TOWNOC_R - TEMPOC_R - TOTHVA_R (accurate 99.66% of the time). To achieve this
-# accuracy, values in TOWNOC_R, TEMPOC_R, and TOTHVA_R are assigned to 0.
-rhfs$TOWNOC_R[rhfs$TOWNOC_R %in% c(-9, -8)] <- 0
-rhfs$TEMPOC_R[rhfs$TEMPOC_R %in% c(-9, -8)] <- 0
-rhfs$TOTHVA_R[rhfs$TOTHVA_R %in% c(-9, -8)] <- 0
-
-
-# When all components of OPEX_R are explicitly 0, then OPEX_R is 0. The
-# corresponding OPEXPU_R (OPEX_R / NUMUNITS_R) are therefore also 0.
-trivially.missing.opex_r <- rhfs |> 
-  mutate(id = row_number()) |> 
-  filter( 
-    OPEX_R == -9 & 
-      if_all(c(OPPAY, OPINSUR, OPELGAS, OPWTRSWR, OPREP, OPMNG, OPPROTH,
-               OPSECUR, OPLAND, OPOTHEX), \(x) x == 0)
-    ) |>
-  select(id, OPEX_R, OPEXPU_R, OPPAY, OPINSUR, OPELGAS, OPWTRSWR, OPREP, OPMNG,
-         OPPROTH, OPSECUR, OPLAND, OPOTHEX) |> 
-  pull(id)
-
-rhfs$OPEX_R[trivially.missing.opex_r] <- 0
-rhfs$OPEXPU_R[trivially.missing.opex_r] <- 0
-
-
-# When TRENOC_R is -8, then UNITSTAT is 1 (rented) or 2 (vacant, for rent).
-rhfs |> 
-  select(TRENOC_R, UNITSTAT) |> 
-  filter(TRENOC_R == -8) |> 
-  summarize(
-    n(), 
-    .by = UNITSTAT
-  )
-
-# TRENOC_R's (number of renter-occupied units) 377 -8s are due to them being
-# outside of its universe of NUMUNITS >= 2. They can be derived from UNITSTAT.
-rhfs$TRENOC_R <- ifelse(
-  # If UNITSTAT is 1, then TRENOC_R is now 1.
-  rhfs$UNITSTAT == "1", 1,
-  # If UNITSTAT is 2, then TRENOC_R is now 0.
-  ifelse(rhfs$UNITSTAT == "2", 0,
-         # Otherwise, leave unchanged.
-         rhfs$TRENOC_R))
-
-
-# When TRENVA_R is -8, then UNITSTAT is 1 (rented) or 2 (vacant, for rent).
-rhfs |> 
-  select(TRENVA_R, UNITSTAT) |> 
-  filter(TRENVA_R == -8) |> 
-  summarize(
-    n(), 
-    .by = UNITSTAT
-  )
-
-# TRENVA_R's (number of vacant for rent units) 377 -8s are due to them being
-# outside of its universe of NUMUNITS >= 2. They can be derived from UNITSTAT.
-rhfs$TRENVA_R <- ifelse(
-  # If UNITSTAT is 1, then TRENVA_R is now 0.
-  rhfs$UNITSTAT == "1", 0,
-  # If UNITSTAT is 2, then TRENVA_R is now 1.
-  ifelse(rhfs$UNITSTAT == "2", 1,
-         # Otherwise, leave unchanged.
-         rhfs$TRENVA_R))
-
-
-# BROOMS is observed for all but one single-unit property
-rhfs |> 
-  select(BROOMS, BED0_R, BED1_R, BED2_R, BED3_R) |> 
-    filter(BED0_R == -8)
-
-# BED0_R, BED1_R, BED2_R, and BED3_R's 377 -8s are due to them being
-# outside of their universe of NUMUNITS >= 2. They can be derived from BROOMS.
-rhfs <- rhfs |>
-  mutate(
-    single = NUMUNITS_R == 1 & BROOMS >= 0,
-    BED0_R = if_else(single, as.integer(BROOMS == 0), BED0_R),
-    BED1_R = if_else(single, as.integer(BROOMS == 1), BED1_R),
-    BED2_R = if_else(single, as.integer(BROOMS == 2), BED2_R),
-    BED3_R = if_else(single, as.integer(BROOMS >= 3), BED3_R)
-  ) |>
-  select(-single)
-
-
-# RENT's 27 rent-band variables are only applicable to properties with
-# NUMUNITS >= 2. For single-unit properties, RENT provides the monthly rent,
-# which can be used to determine the corresponding rent bands. Because RENT is
-# rounded, some observations' possible original rents span multiple rent bands,
-# preventing a unique assignment. Cells that must be 0 or 1 are imputed;
-# ambiguous cells and properties with unreported RENT remain unchanged. RENT
-# values topcoded as 5644 are assigned to RENT5000_R.
-
-# Lower endpoints of the 27 rent bands, in ascending order.
-rent_starts <- c(
-  RENTNO_R = 0,
-  RENTLT249_R = 1,
-  RENT274_R = 250,
-  RENT299_R = 275,
-  RENT349_R = 300,
-  RENT399_R = 350,
-  RENT449_R = 400,
-  RENT499_R = 450,
-  RENT549_R = 500,
-  RENT599_R = 550,
-  RENT649_R = 600,
-  RENT699_R = 650,
-  RENT749_R = 700,
-  RENT799_R = 750,
-  RENT899_R = 800,
-  RENT999_R = 900,
-  RENT1099_R = 1000,
-  RENT1249_R = 1100,
-  RENT1499_R = 1250,
-  RENT1999_R = 1500,
-  RENT2499_R = 2000,
-  RENT2999_R = 2500,
-  RENT3499_R = 3000,
-  RENT3999_R = 3500,
-  RENT4499_R = 4000,
-  RENT4999_R = 4500,
-  RENT5000_R = 5000
-)
-
-# The corresponding upper endpoints.
-rent_ends <- set_names(
-  c(unname(rent_starts[-1]) - 1, Inf),
-  names(rent_starts)
-)
-
-rent_cols <- names(rent_starts)
-
-# Snapshot for comparison after the imputations.
-# Useful for checks that are not explicitly included in this .Rmd.
-rent_before <- rhfs |>
-  select(NUMUNITS_R, RENT, all_of(rent_cols))
-
-rhfs <- rhfs |>
-  mutate(
-    .rent_low = case_when(
-      NUMUNITS_R != 1 | RENT < 0 ~ NA_real_,
-      RENT == 5644 ~ 5000,
-      RENT == 1000 ~ 975,
-      RENT < 1000 ~ pmax(RENT - 25, 0),
-      TRUE ~ RENT - 50
-    ),
-    .rent_high = case_when(
-      is.na(.rent_low) ~ NA_real_,
-      RENT == 5644 ~ Inf,
-      RENT < 1000 ~ RENT + 24,
-      TRUE ~ RENT + 49
-    ),
-    across(
-      all_of(rent_cols),
-      \(x) case_when(
-        .rent_low >= rent_starts[[cur_column()]] &
-          .rent_high <= rent_ends[[cur_column()]] ~ 1L,
-        .rent_high < rent_starts[[cur_column()]] |
-          .rent_low > rent_ends[[cur_column()]] ~ 0L,
-        TRUE ~ x
+  
+  
+  # Viewing targets for imputation
+  rhfs |> 
+    mutate(id = row_number()) |> 
+    select(COMMSPACE, COMMRENT, RECCOMMREN) |> 
+    filter(COMMSPACE == 2)
+  
+  # If there is no commercial space on this property, then the property did not
+  # receive any rental income from a commercial use of the property.
+  rhfs$RECCOMMREN[rhfs$COMMSPACE == 2] <- "2"
+  rhfs$COMMRENT <- ifelse(rhfs$COMMSPACE == 2, 0, rhfs$COMMRENT)
+  
+  
+  rhfs |> 
+    mutate(id = row_number()) |> 
+    select(RECCOMMREN, COMMRENT) |> 
+    filter(RECCOMMREN == 2) |> 
+    summarize(
+      n(), 
+      .by = COMMRENT
+    )
+  
+  # If commercial rent was not received, then commercial rent should be 0
+  rhfs$COMMRENT <- ifelse(rhfs$RECCOMMREN == 2, 0, rhfs$COMMRENT)
+  
+  
+  # More informative than "-8"
+  rhfs <- rhfs |> 
+    mutate(
+      UNITSTAT = fct_recode(
+        UNITSTAT, 
+        "Not a single unit" = "-8"
       )
     )
-  ) |>
-  select(-.rent_low, -.rent_high)
-
-
-# If DEBT is 2 (no mortgage or similar debt), then DEBTNUM (number of mortgages
-# or similar debts) is 0. This expands DEBTNUM's universe.
-rhfs$DEBTNUM <- ifelse(rhfs$DEBT == 2, 0, rhfs$DEBTNUM)
-
-
-# RCONTROL's 377 -8s are due to these values being outside of its universe of
-# NUMUNITS >= 2. 311 of them can be derived from RCONTROLAHS.
-rhfs <- rhfs |>
-  mutate(
-    RCONTROL = case_when(
-      NUMUNITS_R == 1 & RCONTROL == -8 & RCONTROLAHS == "1" ~ 1,
-      NUMUNITS_R == 1 & RCONTROL == -8 & RCONTROLAHS == "2" ~ 0,
-      TRUE ~ RCONTROL
+  
+  
+  # TOTRENTVAC's (total units for rent or vacant-for rent) 377 missing values are
+  # due to them being outside its universe of NUMUNITS >= 2. UNITSTAT (status of
+  # single unit) indicates that all of these values are rented or vacant for rent,
+  # pointing towards the idea that the 377 missing values should have a TOTRENTVAC
+  # of 1.
+  table(rhfs$TOTRENTVAC)
+  table(rhfs$UNITSTAT)
+  rhfs$TOTRENTVAC <- ifelse(rhfs$TOTRENTVAC == -9, 1, rhfs$TOTRENTVAC)
+  
+  
+  # Reverse engineering TOTRENTVAC indicates that it is constructed by NUMUNITS - 
+  # TOWNOC_R - TEMPOC_R - TOTHVA_R (accurate 99.66% of the time). To achieve this
+  # accuracy, values in TOWNOC_R, TEMPOC_R, and TOTHVA_R are assigned to 0.
+  rhfs$TOWNOC_R[rhfs$TOWNOC_R %in% c(-9, -8)] <- 0
+  rhfs$TEMPOC_R[rhfs$TEMPOC_R %in% c(-9, -8)] <- 0
+  rhfs$TOTHVA_R[rhfs$TOTHVA_R %in% c(-9, -8)] <- 0
+  
+  
+  # When all components of OPEX_R are explicitly 0, then OPEX_R is 0. The
+  # corresponding OPEXPU_R (OPEX_R / NUMUNITS_R) are therefore also 0.
+  trivially.missing.opex_r <- rhfs |> 
+    mutate(id = row_number()) |> 
+    filter( 
+      OPEX_R == -9 & 
+        if_all(c(OPPAY, OPINSUR, OPELGAS, OPWTRSWR, OPREP, OPMNG, OPPROTH,
+                 OPSECUR, OPLAND, OPOTHEX), \(x) x == 0)
+      ) |>
+    select(id, OPEX_R, OPEXPU_R, OPPAY, OPINSUR, OPELGAS, OPWTRSWR, OPREP, OPMNG,
+           OPPROTH, OPSECUR, OPLAND, OPOTHEX) |> 
+    pull(id)
+  
+  rhfs$OPEX_R[trivially.missing.opex_r] <- 0
+  rhfs$OPEXPU_R[trivially.missing.opex_r] <- 0
+  
+  
+  # When TRENOC_R is -8, then UNITSTAT is 1 (rented) or 2 (vacant, for rent).
+  rhfs |> 
+    select(TRENOC_R, UNITSTAT) |> 
+    filter(TRENOC_R == -8) |> 
+    summarize(
+      n(), 
+      .by = UNITSTAT
     )
+  
+  # TRENOC_R's (number of renter-occupied units) 377 -8s are due to them being
+  # outside of its universe of NUMUNITS >= 2. They can be derived from UNITSTAT.
+  rhfs$TRENOC_R <- ifelse(
+    # If UNITSTAT is 1, then TRENOC_R is now 1.
+    rhfs$UNITSTAT == "1", 1,
+    # If UNITSTAT is 2, then TRENOC_R is now 0.
+    ifelse(rhfs$UNITSTAT == "2", 0,
+           # Otherwise, leave unchanged.
+           rhfs$TRENOC_R))
+  
+  
+  # When TRENVA_R is -8, then UNITSTAT is 1 (rented) or 2 (vacant, for rent).
+  rhfs |> 
+    select(TRENVA_R, UNITSTAT) |> 
+    filter(TRENVA_R == -8) |> 
+    summarize(
+      n(), 
+      .by = UNITSTAT
+    )
+  
+  # TRENVA_R's (number of vacant for rent units) 377 -8s are due to them being
+  # outside of its universe of NUMUNITS >= 2. They can be derived from UNITSTAT.
+  rhfs$TRENVA_R <- ifelse(
+    # If UNITSTAT is 1, then TRENVA_R is now 0.
+    rhfs$UNITSTAT == "1", 0,
+    # If UNITSTAT is 2, then TRENVA_R is now 1.
+    ifelse(rhfs$UNITSTAT == "2", 1,
+           # Otherwise, leave unchanged.
+           rhfs$TRENVA_R))
+  
+  
+  # BROOMS is observed for all but one single-unit property
+  rhfs |> 
+    select(BROOMS, BED0_R, BED1_R, BED2_R, BED3_R) |> 
+      filter(BED0_R == -8)
+  
+  # BED0_R, BED1_R, BED2_R, and BED3_R's 377 -8s are due to them being
+  # outside of their universe of NUMUNITS >= 2. They can be derived from BROOMS.
+  rhfs <- rhfs |>
+    mutate(
+      single = NUMUNITS_R == 1 & BROOMS >= 0,
+      BED0_R = if_else(single, as.integer(BROOMS == 0), BED0_R),
+      BED1_R = if_else(single, as.integer(BROOMS == 1), BED1_R),
+      BED2_R = if_else(single, as.integer(BROOMS == 2), BED2_R),
+      BED3_R = if_else(single, as.integer(BROOMS >= 3), BED3_R)
+    ) |>
+    select(-single)
+  
+  
+  # RENT's 27 rent-band variables are only applicable to properties with
+  # NUMUNITS >= 2. For single-unit properties, RENT provides the monthly rent,
+  # which can be used to determine the corresponding rent bands. Because RENT is
+  # rounded, some observations' possible original rents span multiple rent bands,
+  # preventing a unique assignment. Cells that must be 0 or 1 are imputed;
+  # ambiguous cells and properties with unreported RENT remain unchanged. RENT
+  # values topcoded as 5644 are assigned to RENT5000_R.
+  
+  # Lower endpoints of the 27 rent bands, in ascending order.
+  rent_starts <- c(
+    RENTNO_R = 0,
+    RENTLT249_R = 1,
+    RENT274_R = 250,
+    RENT299_R = 275,
+    RENT349_R = 300,
+    RENT399_R = 350,
+    RENT449_R = 400,
+    RENT499_R = 450,
+    RENT549_R = 500,
+    RENT599_R = 550,
+    RENT649_R = 600,
+    RENT699_R = 650,
+    RENT749_R = 700,
+    RENT799_R = 750,
+    RENT899_R = 800,
+    RENT999_R = 900,
+    RENT1099_R = 1000,
+    RENT1249_R = 1100,
+    RENT1499_R = 1250,
+    RENT1999_R = 1500,
+    RENT2499_R = 2000,
+    RENT2999_R = 2500,
+    RENT3499_R = 3000,
+    RENT3999_R = 3500,
+    RENT4499_R = 4000,
+    RENT4999_R = 4500,
+    RENT5000_R = 5000
   )
-
-
-# LOWRENT and HIRENT are -8 for NUMUNITS >= 2. For 14 vacant-for-rent properties
-# with reported, non-topcoded RENT (the topcoded value is RENT = 5644), both
-# LOWRENT and HIRENT equal RENT.
-rhfs |> 
-  select(UNITSTAT, LOWRENT, HIRENT, RENT) |> 
-  filter(UNITSTAT == 2)
-
-rhfs <- rhfs |>
-  mutate(
-    across(
-      c(LOWRENT, HIRENT),
-      \(x) if_else(
-        NUMUNITS_R == 1 & UNITSTAT == "2" &
-          RENT >= 0 & RENT != 5644 & x == -8,
-        RENT, x
+  
+  # The corresponding upper endpoints.
+  rent_ends <- set_names(
+    c(unname(rent_starts[-1]) - 1, Inf),
+    names(rent_starts)
+  )
+  
+  rent_cols <- names(rent_starts)
+  
+  # Snapshot for comparison after the imputations.
+  # Useful for checks that are not explicitly included in this .Rmd.
+  rent_before <- rhfs |>
+    select(NUMUNITS_R, RENT, all_of(rent_cols))
+  
+  rhfs <- rhfs |>
+    mutate(
+      .rent_low = case_when(
+        NUMUNITS_R != 1 | RENT < 0 ~ NA_real_,
+        RENT == 5644 ~ 5000,
+        RENT == 1000 ~ 975,
+        RENT < 1000 ~ pmax(RENT - 25, 0),
+        TRUE ~ RENT - 50
+      ),
+      .rent_high = case_when(
+        is.na(.rent_low) ~ NA_real_,
+        RENT == 5644 ~ Inf,
+        RENT < 1000 ~ RENT + 24,
+        TRUE ~ RENT + 49
+      ),
+      across(
+        all_of(rent_cols),
+        \(x) case_when(
+          .rent_low >= rent_starts[[cur_column()]] &
+            .rent_high <= rent_ends[[cur_column()]] ~ 1L,
+          .rent_high < rent_starts[[cur_column()]] |
+            .rent_low > rent_ends[[cur_column()]] ~ 0L,
+          TRUE ~ x
+        )
+      )
+    ) |>
+    select(-.rent_low, -.rent_high)
+  
+  
+  # If DEBT is 2 (no mortgage or similar debt), then DEBTNUM (number of mortgages
+  # or similar debts) is 0. This expands DEBTNUM's universe.
+  rhfs$DEBTNUM <- ifelse(rhfs$DEBT == 2, 0, rhfs$DEBTNUM)
+  
+  
+  # RCONTROL's 377 -8s are due to these values being outside of its universe of
+  # NUMUNITS >= 2. 311 of them can be derived from RCONTROLAHS.
+  rhfs <- rhfs |>
+    mutate(
+      RCONTROL = case_when(
+        NUMUNITS_R == 1 & RCONTROL == -8 & RCONTROLAHS == "1" ~ 1,
+        NUMUNITS_R == 1 & RCONTROL == -8 & RCONTROLAHS == "2" ~ 0,
+        TRUE ~ RCONTROL
       )
     )
-  )
-
-
-# Viewing the targets for imputation
-rhfs |> 
-  select(OPEX_R, OPPAY, OPINSUR, OPELGAS, OPWTRSWR, OPREP, OPMNG,
-         OPPROTH, OPSECUR, OPLAND, OPOTHEX)
-
-# A component of OPEX_R coded -8 contributes zero when OPEX_R is observed.
-rhfs <- rhfs |>
-  mutate(
-    across(
-      all_of(c("OPPAY", "OPINSUR", "OPELGAS", "OPWTRSWR", "OPREP", "OPMNG",
-               "OPPROTH", "OPSECUR", "OPLAND", "OPOTHEX")),
-      \(x) if_else(OPEX_R >= 0 & x == -8, 0L, x)
+  
+  
+  # LOWRENT and HIRENT are -8 for NUMUNITS >= 2. For 14 vacant-for-rent properties
+  # with reported, non-topcoded RENT (the topcoded value is RENT = 5644), both
+  # LOWRENT and HIRENT equal RENT.
+  rhfs |> 
+    select(UNITSTAT, LOWRENT, HIRENT, RENT) |> 
+    filter(UNITSTAT == 2)
+  
+  rhfs <- rhfs |>
+    mutate(
+      across(
+        c(LOWRENT, HIRENT),
+        \(x) if_else(
+          NUMUNITS_R == 1 & UNITSTAT == "2" &
+            RENT >= 0 & RENT != 5644 & x == -8,
+          RENT, x
+        )
+      )
     )
-  )
-
-
-rhfs_before <- rhfs
-
-# Apply only to explicit sentinel cells. This also preserves unclassified -8/-9
-# levels in factors when only SOME rows have a known skip reason.
-apply_clean_rule <- function(rule, variable, guard, replacement,
-                             expected = c("-8", "-9")) {
-  if (!variable %in% names(rhfs)) stop(rule, ": missing column ", variable)
-  if (length(guard) != nrow(rhfs)) stop(rule, ": invalid guard length")
-  rows <- which(guard %in% TRUE)
-  if (!length(rows)) return(invisible(0L))
-  old_column <- rhfs[[variable]]
-  old <- as.character(old_column[rows])
-  if (anyNA(old) || any(!old %in% expected)) {
-    bad <- rows[is.na(old) | !old %in% expected]
-    stop(rule, ": non-target cell(s) in ", variable, "; CONTROLPUF: ",
-         paste(head(rhfs$CONTROLPUF[bad], 20), collapse = ", "))
-  }
-  if (length(replacement) == 1L) replacement <- rep(replacement, length(rows))
-  if (length(replacement) != length(rows) || anyNA(replacement) ||
-      any(as.character(replacement) %in% c("-8", "-9"))) {
-    stop(rule, ": invalid replacement for ", variable)
-  }
-  new_column <- old_column
-  if (is.factor(new_column)) {
-    new_column <- forcats::fct_expand(new_column, unique(as.character(replacement)))
-    new_column[rows] <- as.character(replacement)
-  } else {
-    if (!is.numeric(new_column) || !is.numeric(replacement)) {
-      stop(rule, ": replacement must preserve the numeric type of ", variable)
+  
+  
+  # Viewing the targets for imputation
+  rhfs |> 
+    select(OPEX_R, OPPAY, OPINSUR, OPELGAS, OPWTRSWR, OPREP, OPMNG,
+           OPPROTH, OPSECUR, OPLAND, OPOTHEX)
+  
+  # A component of OPEX_R coded -8 contributes zero when OPEX_R is observed.
+  rhfs <- rhfs |>
+    mutate(
+      across(
+        all_of(c("OPPAY", "OPINSUR", "OPELGAS", "OPWTRSWR", "OPREP", "OPMNG",
+                 "OPPROTH", "OPSECUR", "OPLAND", "OPOTHEX")),
+        \(x) if_else(OPEX_R >= 0 & x == -8, 0L, x)
+      )
+    )
+  
+  
+  rhfs_before <- rhfs
+  
+  # Apply only to explicit sentinel cells. This also preserves unclassified -8/-9
+  # levels in factors when only SOME rows have a known skip reason.
+  apply_clean_rule <- function(rule, variable, guard, replacement,
+                               expected = c("-8", "-9")) {
+    if (!variable %in% names(rhfs)) stop(rule, ": missing column ", variable)
+    if (length(guard) != nrow(rhfs)) stop(rule, ": invalid guard length")
+    rows <- which(guard %in% TRUE)
+    if (!length(rows)) return(invisible(0L))
+    old_column <- rhfs[[variable]]
+    old <- as.character(old_column[rows])
+    if (anyNA(old) || any(!old %in% expected)) {
+      bad <- rows[is.na(old) | !old %in% expected]
+      stop(rule, ": non-target cell(s) in ", variable, "; CONTROLPUF: ",
+           paste(head(rhfs$CONTROLPUF[bad], 20), collapse = ", "))
     }
-    new_column[rows] <- replacement
+    if (length(replacement) == 1L) replacement <- rep(replacement, length(rows))
+    if (length(replacement) != length(rows) || anyNA(replacement) ||
+        any(as.character(replacement) %in% c("-8", "-9"))) {
+      stop(rule, ": invalid replacement for ", variable)
+    }
+    new_column <- old_column
+    if (is.factor(new_column)) {
+      new_column <- forcats::fct_expand(new_column, unique(as.character(replacement)))
+      new_column[rows] <- as.character(replacement)
+    } else {
+      if (!is.numeric(new_column) || !is.numeric(replacement)) {
+        stop(rule, ": replacement must preserve the numeric type of ", variable)
+      }
+      new_column[rows] <- replacement
+    }
+    if (!identical(as.character(new_column[rows]), as.character(replacement))) {
+      stop(rule, ": assignment failed for ", variable)
+    }
+    rhfs[[variable]] <<- new_column
+    invisible(length(rows))
   }
-  if (!identical(as.character(new_column[rows]), as.character(replacement))) {
-    stop(rule, ": assignment failed for ", variable)
+  
+  # Structural labels describe the skip, NOT a presumed 'No' or a zero response.
+  # The factor types and their existing response levels are left intact.
+  apply_clean_rule("S01_PROPCON", "PROPCON",
+    as.character(rhfs$PROPCON) == "-8" & as.character(rhfs$PROPTOWN) == "1",
+    "Townhome or row house; condominium item skipped", "-8")
+  apply_clean_rule("S02_COMPLEX", "COMPLEX",
+    as.character(rhfs$COMPLEX) == "-8" & as.character(rhfs$PROPCON) == "1",
+    "Condominium; complex item skipped", "-8")
+  apply_clean_rule("S03_YRNEWBLG_R", "YRNEWBLG_R",
+    as.character(rhfs$YRNEWBLG_R) == "-8" & as.character(rhfs$NUMBLD_R) == "1",
+    "Only one residential building", "-8")
+  apply_clean_rule("S04_LEASLNG", "LEASLNG",
+    as.character(rhfs$LEASLNG) == "-8" & rhfs$NUMUNITS_R > 1,
+    "Multi-unit property; single-unit lease item skipped", "-8")
+  apply_clean_rule("S05_LNGTRMPRV_MULTI", "LNGTRMPRV",
+    as.character(rhfs$LNGTRMPRV) == "-8" & rhfs$NUMUNITS_R > 1,
+    "Multi-unit property; prior lease item skipped", "-8")
+  apply_clean_rule("S06_LNGTRMPRV_LONG", "LNGTRMPRV",
+    as.character(rhfs$LNGTRMPRV) == "-8" & rhfs$NUMUNITS_R == 1 &
+      as.character(rhfs$LEASLNG) == "1",
+    "Long-term lease; prior long-term item skipped", "-8")
+  apply_clean_rule("S07_WEEKLNG", "WEEKLNG",
+    as.character(rhfs$WEEKLNG) == "-8" & rhfs$NUMUNITS_R == 1,
+    "Single-unit route; weekly availability item skipped", "-8")
+  apply_clean_rule("S08_RNTAPPFEEWAIV", "RNTAPPFEEWAIV",
+    as.character(rhfs$RNTAPPFEEWAIV) == "-8" &
+      as.character(rhfs$NORNTAPPFEE) == "1" &
+      as.character(rhfs$RNTAPPFEE_R) == "1",
+    "No application fee to waive", "-8")
+  apply_clean_rule("S09_NORNTAPPFEE", "NORNTAPPFEE",
+    as.character(rhfs$NORNTAPPFEE) == "-9" &
+      as.character(rhfs$RNTAPPFEE_R) %in% as.character(2:6),
+    "Application fee amount reported", "-9")
+  apply_clean_rule("S10_YRPROPREHAB_DEV", "YRPROPREHAB_R",
+    as.character(rhfs$YRPROPREHAB_R) == "-8" & as.character(rhfs$HOWACQ) == "1",
+    "Developed new residential buildings", "-8")
+  apply_clean_rule("S11_YRPROPREHAB_BUY", "YRPROPREHAB_R",
+    as.character(rhfs$YRPROPREHAB_R) == "-8" & as.character(rhfs$HOWACQ) == "3",
+    "Purchased without substantial rehabilitation", "-8")
+  
+  # Q9 and Q10 use a count for multi-unit properties and a yes/no answer for
+  # single-unit properties. The handful of multi-unit yes/no answers already
+  # present in the PUF are preserved; no yes/no value is invented for a skip.
+  apply_clean_rule("S12_RCONTROLAHS", "RCONTROLAHS",
+    as.character(rhfs$RCONTROLAHS) == "-9" & rhfs$NUMUNITS_R > 1,
+    "Multi-unit route; rent-control yes/no not recorded", "-9")
+  apply_clean_rule("S13_OFFSTPARKAHS", "OFFSTPARKAHS",
+    as.character(rhfs$OFFSTPARKAHS) == "-8" & rhfs$NUMUNITS_R > 1,
+    "Multi-unit route; parking yes/no not recorded", "-8")
+  
+  # The program-benefit questions were omitted on the single-unit survey route.
+  # These labels do not assert that the property had no program benefits.
+  for (variable in c("GOVBELOW", "RSUBSIDY", "ELDERLY", "GOVGRANT",
+                     "BENEOTH", "STLOWINC")) {
+    apply_clean_rule(paste0("S14_", variable), variable,
+      as.character(rhfs[[variable]]) == "-8" & rhfs$NUMUNITS_R == 1,
+      "Single-unit property; program item skipped", "-8")
   }
-  rhfs[[variable]] <<- new_column
-  invisible(length(rows))
-}
-
-# Structural labels describe the skip, NOT a presumed 'No' or a zero response.
-# The factor types and their existing response levels are left intact.
-apply_clean_rule("S01_PROPCON", "PROPCON",
-  as.character(rhfs$PROPCON) == "-8" & as.character(rhfs$PROPTOWN) == "1",
-  "Townhome or row house; condominium item skipped", "-8")
-apply_clean_rule("S02_COMPLEX", "COMPLEX",
-  as.character(rhfs$COMPLEX) == "-8" & as.character(rhfs$PROPCON) == "1",
-  "Condominium; complex item skipped", "-8")
-apply_clean_rule("S03_YRNEWBLG_R", "YRNEWBLG_R",
-  as.character(rhfs$YRNEWBLG_R) == "-8" & as.character(rhfs$NUMBLD_R) == "1",
-  "Only one residential building", "-8")
-apply_clean_rule("S04_LEASLNG", "LEASLNG",
-  as.character(rhfs$LEASLNG) == "-8" & rhfs$NUMUNITS_R > 1,
-  "Multi-unit property; single-unit lease item skipped", "-8")
-apply_clean_rule("S05_LNGTRMPRV_MULTI", "LNGTRMPRV",
-  as.character(rhfs$LNGTRMPRV) == "-8" & rhfs$NUMUNITS_R > 1,
-  "Multi-unit property; prior lease item skipped", "-8")
-apply_clean_rule("S06_LNGTRMPRV_LONG", "LNGTRMPRV",
-  as.character(rhfs$LNGTRMPRV) == "-8" & rhfs$NUMUNITS_R == 1 &
-    as.character(rhfs$LEASLNG) == "1",
-  "Long-term lease; prior long-term item skipped", "-8")
-apply_clean_rule("S07_WEEKLNG", "WEEKLNG",
-  as.character(rhfs$WEEKLNG) == "-8" & rhfs$NUMUNITS_R == 1,
-  "Single-unit route; weekly availability item skipped", "-8")
-apply_clean_rule("S08_RNTAPPFEEWAIV", "RNTAPPFEEWAIV",
-  as.character(rhfs$RNTAPPFEEWAIV) == "-8" &
-    as.character(rhfs$NORNTAPPFEE) == "1" &
-    as.character(rhfs$RNTAPPFEE_R) == "1",
-  "No application fee to waive", "-8")
-apply_clean_rule("S09_NORNTAPPFEE", "NORNTAPPFEE",
-  as.character(rhfs$NORNTAPPFEE) == "-9" &
-    as.character(rhfs$RNTAPPFEE_R) %in% as.character(2:6),
-  "Application fee amount reported", "-9")
-apply_clean_rule("S10_YRPROPREHAB_DEV", "YRPROPREHAB_R",
-  as.character(rhfs$YRPROPREHAB_R) == "-8" & as.character(rhfs$HOWACQ) == "1",
-  "Developed new residential buildings", "-8")
-apply_clean_rule("S11_YRPROPREHAB_BUY", "YRPROPREHAB_R",
-  as.character(rhfs$YRPROPREHAB_R) == "-8" & as.character(rhfs$HOWACQ) == "3",
-  "Purchased without substantial rehabilitation", "-8")
-
-# Q9 and Q10 use a count for multi-unit properties and a yes/no answer for
-# single-unit properties. The handful of multi-unit yes/no answers already
-# present in the PUF are preserved; no yes/no value is invented for a skip.
-apply_clean_rule("S12_RCONTROLAHS", "RCONTROLAHS",
-  as.character(rhfs$RCONTROLAHS) == "-9" & rhfs$NUMUNITS_R > 1,
-  "Multi-unit route; rent-control yes/no not recorded", "-9")
-apply_clean_rule("S13_OFFSTPARKAHS", "OFFSTPARKAHS",
-  as.character(rhfs$OFFSTPARKAHS) == "-8" & rhfs$NUMUNITS_R > 1,
-  "Multi-unit route; parking yes/no not recorded", "-8")
-
-# The program-benefit questions were omitted on the single-unit survey route.
-# These labels do not assert that the property had no program benefits.
-for (variable in c("GOVBELOW", "RSUBSIDY", "ELDERLY", "GOVGRANT",
-                   "BENEOTH", "STLOWINC")) {
-  apply_clean_rule(paste0("S14_", variable), variable,
-    as.character(rhfs[[variable]]) == "-8" & rhfs$NUMUNITS_R == 1,
-    "Single-unit property; program item skipped", "-8")
-}
-
-# A recorded debt makes the 'why no mortgage' question inapplicable.
-apply_clean_rule("S15_WHYNOMRT", "WHYNOMRT",
-  as.character(rhfs$WHYNOMRT) == "-8" & as.character(rhfs$DEBT) == "1",
-  "Mortgage or similar debt present", "-8")
-
-# For no-debt properties, first-debt questions have no defined answer. These
-# factor labels keep the difference between 'no debt' and unreported DEBT.
-no_debt_factors <- c(
-  "DEBT1", "YRMORT_R", "MORTAMT_R", "OUTBAL_R", "GREENMORT",
-  "MORTGET", "LOCTYP", "REGPAY", "PMTFREQ", "RPIPRIN",
-  "RPIPRPINS", "RPIPMI", "RPIPRPTAX"
-)
-for (variable in no_debt_factors) {
-  apply_clean_rule(paste0("S16_", variable), variable,
-    as.character(rhfs[[variable]]) == "-8" & as.character(rhfs$DEBT) == "2",
-    "No mortgage or similar debt", "-8")
-}
-apply_clean_rule("S17_LOCTYP", "LOCTYP",
-  as.character(rhfs$LOCTYP) == "-8" &
-    as.character(rhfs$DEBT1) %in% c("1", "2", "4"),
-  "First debt not a home equity line or loan", "-8")
-for (variable in c("PMTFREQ", "RPIPRIN", "RPIPRPINS", "RPIPMI", "RPIPRPTAX")) {
-  apply_clean_rule(paste0("S18_", variable), variable,
-    as.character(rhfs[[variable]]) == "-8" & as.character(rhfs$REGPAY) == "2",
-    "No regularly required payment", "-8")
-}
-
-# A website question routes to properties with at least ten units. The other
-# advertising methods route past a respondent who said no advertising.
-apply_clean_rule("S19_ADWEBSITE_SMALL", "ADWEBSITE",
-  as.character(rhfs$ADWEBSITE) == "-8" & rhfs$NUMUNITS_R < 10,
-  "Fewer than ten units; website item skipped", "-8")
-apply_clean_rule("S20_ADWEBSITE_NOAD", "ADWEBSITE",
-  as.character(rhfs$ADWEBSITE) == "-8" & rhfs$NUMUNITS_R >= 10 &
-    as.character(rhfs$ADVERTISE) == "2",
-  "Did not advertise; website item skipped", "-8")
-for (variable in c("ADONLINE", "ADOTHONLINE", "ADNEWSPAPER",
-                   "ADAGENCY", "ADAGENT")) {
-  apply_clean_rule(paste0("S21_", variable), variable,
-    as.character(rhfs[[variable]]) == "-8" & as.character(rhfs$ADVERTISE) == "2",
-    "Did not advertise; method item skipped", "-8")
-}
-apply_clean_rule("S22_MLS_NOAD", "MLS",
-  as.character(rhfs$MLS) == "-8" & as.character(rhfs$ADVERTISE) == "2",
-  "Did not advertise; MLS item skipped", "-8")
-apply_clean_rule("S23_MLS_NOAGENT", "MLS",
-  as.character(rhfs$MLS) == "-8" & as.character(rhfs$ADAGENT) == "2",
-  "No real estate agent used", "-8")
-
-# The parking yes/no question was answered 'No' for these single-unit homes.
-apply_clean_rule("N01_OFFSTPARK", "OFFSTPARK",
-  as.character(rhfs$OFFSTPARK) == "-9" & rhfs$NUMUNITS_R == 1 &
-    as.character(rhfs$OFFSTPARKAHS) == "2", 0, "-9")
-
-# All residential units in these seven rows are already accounted for without
-# any vacant-for-rent units. The independent rental total also equals rented.
-occupancy_components <- c("TRENOC_R", "TOWNOC_R", "TEMPOC_R", "TOTHVA_R")
-occupancy_complete <- rowSums(sapply(rhfs[occupancy_components],
-                                   function(x) !is.na(x) & x >= 0)) == 4L
-occupancy_sum <- rowSums(rhfs[occupancy_components])
-vacant_zero_guard <- occupancy_complete & rhfs$NUMUNITS_R >= 0 &
-  rhfs$NUMUNITS_R == occupancy_sum & rhfs$TOTRENTVAC >= 0 &
-  rhfs$TOTRENTVAC == rhfs$TRENOC_R
-apply_clean_rule("N02_TRENVA_R", "TRENVA_R",
-  as.character(rhfs$TRENVA_R) == "-9" & vacant_zero_guard, 0, "-9")
-
-# Q17 calls each CP* cell marked -8 'Not Applicable' and defines the reported
-# total as a sum. Validate that identity on complete observed totals first.
-capital_components <- c(
-  "CPHEATAMT", "CPRFAMT", "CPWINAMT", "CPDOORAMT", "CPFLRAMT",
-  "CPEXTAMT", "CPPLBAMT", "CPELEAMT", "CPKITAMT", "CPBATAMT",
-  "CPACCAMT", "CPOTHAMT"
-)
-capital_matrix <- as.matrix(rhfs[capital_components])
-capital_complete <- rowSums(!is.na(capital_matrix) &
-  (capital_matrix == -8 | capital_matrix >= 0)) == length(capital_components)
-capital_sum <- rowSums(pmax(capital_matrix, 0))
-
-# A respondent able to report 2023 finances who explicitly supplied at least
-# one zero component, and no positive or unreported component, has a zero sum.
-# All--8 rows are excluded: their entire capital question may have been skipped.
-capital_zero_guard <- as.character(rhfs$PROPANS) == "1" &
-  rhfs$NUMUNITS_R > 0 & rhfs$CAPEX_R == -9 &
-  rhfs$CAPEXPU_R == -9 & capital_complete &
-  rowSums(capital_matrix == 0) >= 1L & capital_sum == 0
-apply_clean_rule("N03_CAPEX_R", "CAPEX_R", capital_zero_guard, 0, "-9")
-# Only the guarded -9 cells may change. Rebuild this column from the snapshot
-# so every published, observed CAPEX_R total stays exactly as it was.
-rhfs$CAPEX_R <- replace(rhfs_before$CAPEX_R,
-                       which(capital_zero_guard %in% TRUE), 0)
-apply_clean_rule("N04_CAPEXPU_R", "CAPEXPU_R", capital_zero_guard, 0, "-9")
-
-# Once a positive or explicitly reconstructed zero total establishes that the
-# capital question was answered, an item marked Not Applicable costs zero.
-for (variable in capital_components) {
-  apply_clean_rule(paste0("N05_", variable), variable,
-    rhfs[[variable]] == -8 & rhfs$CAPEX_R >= 0, 0, "-8")
-}
-
-# The existing cleaning made COMMRENT and OPEX_R explicitly zero on one row
-# whose published cap rate is still -9. Validate the four-input formula using
-# observed rates, including legitimate negative rates. Ratios have 4 decimals.
-caprate_inputs <- rhfs$TOTCOLL >= 0 & rhfs$COMMRENT >= 0 &
-  rhfs$OPEX_R >= 0 & rhfs$MRKTVAL_R > 0
-caprate_value <- (rhfs$TOTCOLL + rhfs$COMMRENT - rhfs$OPEX_R) /
-  rhfs$MRKTVAL_R
-caprate_rows <- which(caprate_inputs &
-  as.character(rhfs$CAPRATE_R) %in% c("-8", "-9"))
-apply_clean_rule("N06_CAPRATE_R", "CAPRATE_R",
-  seq_len(nrow(rhfs)) %in% caprate_rows,
-  round(caprate_value[caprate_rows], 4))
-
-rhfs_new_text <- function(x) {
-  if (!length(x)) return(character())
-  if (is.factor(x)) return(as.character(x))
-  if (is.numeric(x)) {
-    out <- sprintf("%.17g", x)
-    out[is.na(x)] <- NA_character_
-    return(out)
+  
+  # A recorded debt makes the 'why no mortgage' question inapplicable.
+  apply_clean_rule("S15_WHYNOMRT", "WHYNOMRT",
+    as.character(rhfs$WHYNOMRT) == "-8" & as.character(rhfs$DEBT) == "1",
+    "Mortgage or similar debt present", "-8")
+  
+  # For no-debt properties, first-debt questions have no defined answer. These
+  # factor labels keep the difference between 'no debt' and unreported DEBT.
+  no_debt_factors <- c(
+    "DEBT1", "YRMORT_R", "MORTAMT_R", "OUTBAL_R", "GREENMORT",
+    "MORTGET", "LOCTYP", "REGPAY", "PMTFREQ", "RPIPRIN",
+    "RPIPRPINS", "RPIPMI", "RPIPRPTAX"
+  )
+  for (variable in no_debt_factors) {
+    apply_clean_rule(paste0("S16_", variable), variable,
+      as.character(rhfs[[variable]]) == "-8" & as.character(rhfs$DEBT) == "2",
+      "No mortgage or similar debt", "-8")
   }
-  as.character(x)
-}
-rhfs_new_apply <- function(rule, variable, guard, replacement, expected) {
-  rows <- which(guard %in% TRUE)
-  before <- rhfs_new_text(rhfs[[variable]][rows])
-  apply_clean_rule(rule, variable, guard, replacement, expected)
-  if (!length(rows)) return(invisible(0L))
-  after <- rhfs_new_text(rhfs[[variable]][rows])
-  if (anyNA(after) || any(before == after)) {
-    stop(rule, ": cell did not receive its replacement in ", variable,
-         "; CONTROLPUF: ", paste(head(rhfs$CONTROLPUF[rows], 20),
-                                 collapse = ", "))
+  apply_clean_rule("S17_LOCTYP", "LOCTYP",
+    as.character(rhfs$LOCTYP) == "-8" &
+      as.character(rhfs$DEBT1) %in% c("1", "2", "4"),
+    "First debt not a home equity line or loan", "-8")
+  for (variable in c("PMTFREQ", "RPIPRIN", "RPIPRPINS", "RPIPMI", "RPIPRPTAX")) {
+    apply_clean_rule(paste0("S18_", variable), variable,
+      as.character(rhfs[[variable]]) == "-8" & as.character(rhfs$REGPAY) == "2",
+      "No regularly required payment", "-8")
   }
-  invisible(length(rows))
+  
+  # A website question routes to properties with at least ten units. The other
+  # advertising methods route past a respondent who said no advertising.
+  apply_clean_rule("S19_ADWEBSITE_SMALL", "ADWEBSITE",
+    as.character(rhfs$ADWEBSITE) == "-8" & rhfs$NUMUNITS_R < 10,
+    "Fewer than ten units; website item skipped", "-8")
+  apply_clean_rule("S20_ADWEBSITE_NOAD", "ADWEBSITE",
+    as.character(rhfs$ADWEBSITE) == "-8" & rhfs$NUMUNITS_R >= 10 &
+      as.character(rhfs$ADVERTISE) == "2",
+    "Did not advertise; website item skipped", "-8")
+  for (variable in c("ADONLINE", "ADOTHONLINE", "ADNEWSPAPER",
+                     "ADAGENCY", "ADAGENT")) {
+    apply_clean_rule(paste0("S21_", variable), variable,
+      as.character(rhfs[[variable]]) == "-8" & as.character(rhfs$ADVERTISE) == "2",
+      "Did not advertise; method item skipped", "-8")
+  }
+  apply_clean_rule("S22_MLS_NOAD", "MLS",
+    as.character(rhfs$MLS) == "-8" & as.character(rhfs$ADVERTISE) == "2",
+    "Did not advertise; MLS item skipped", "-8")
+  apply_clean_rule("S23_MLS_NOAGENT", "MLS",
+    as.character(rhfs$MLS) == "-8" & as.character(rhfs$ADAGENT) == "2",
+    "No real estate agent used", "-8")
+  
+  # The parking yes/no question was answered 'No' for these single-unit homes.
+  apply_clean_rule("N01_OFFSTPARK", "OFFSTPARK",
+    as.character(rhfs$OFFSTPARK) == "-9" & rhfs$NUMUNITS_R == 1 &
+      as.character(rhfs$OFFSTPARKAHS) == "2", 0, "-9")
+  
+  # All residential units in these seven rows are already accounted for without
+  # any vacant-for-rent units. The independent rental total also equals rented.
+  occupancy_components <- c("TRENOC_R", "TOWNOC_R", "TEMPOC_R", "TOTHVA_R")
+  occupancy_complete <- rowSums(sapply(rhfs[occupancy_components],
+                                     function(x) !is.na(x) & x >= 0)) == 4L
+  occupancy_sum <- rowSums(rhfs[occupancy_components])
+  vacant_zero_guard <- occupancy_complete & rhfs$NUMUNITS_R >= 0 &
+    rhfs$NUMUNITS_R == occupancy_sum & rhfs$TOTRENTVAC >= 0 &
+    rhfs$TOTRENTVAC == rhfs$TRENOC_R
+  apply_clean_rule("N02_TRENVA_R", "TRENVA_R",
+    as.character(rhfs$TRENVA_R) == "-9" & vacant_zero_guard, 0, "-9")
+  
+  # Q17 calls each CP* cell marked -8 'Not Applicable' and defines the reported
+  # total as a sum. Validate that identity on complete observed totals first.
+  capital_components <- c(
+    "CPHEATAMT", "CPRFAMT", "CPWINAMT", "CPDOORAMT", "CPFLRAMT",
+    "CPEXTAMT", "CPPLBAMT", "CPELEAMT", "CPKITAMT", "CPBATAMT",
+    "CPACCAMT", "CPOTHAMT"
+  )
+  capital_matrix <- as.matrix(rhfs[capital_components])
+  capital_complete <- rowSums(!is.na(capital_matrix) &
+    (capital_matrix == -8 | capital_matrix >= 0)) == length(capital_components)
+  capital_sum <- rowSums(pmax(capital_matrix, 0))
+  
+  # A respondent able to report 2023 finances who explicitly supplied at least
+  # one zero component, and no positive or unreported component, has a zero sum.
+  # All--8 rows are excluded: their entire capital question may have been skipped.
+  capital_zero_guard <- as.character(rhfs$PROPANS) == "1" &
+    rhfs$NUMUNITS_R > 0 & rhfs$CAPEX_R == -9 &
+    rhfs$CAPEXPU_R == -9 & capital_complete &
+    rowSums(capital_matrix == 0) >= 1L & capital_sum == 0
+  apply_clean_rule("N03_CAPEX_R", "CAPEX_R", capital_zero_guard, 0, "-9")
+  # Only the guarded -9 cells may change. Rebuild this column from the snapshot
+  # so every published, observed CAPEX_R total stays exactly as it was.
+  rhfs$CAPEX_R <- replace(rhfs_before$CAPEX_R,
+                         which(capital_zero_guard %in% TRUE), 0)
+  apply_clean_rule("N04_CAPEXPU_R", "CAPEXPU_R", capital_zero_guard, 0, "-9")
+  
+  # Once a positive or explicitly reconstructed zero total establishes that the
+  # capital question was answered, an item marked Not Applicable costs zero.
+  for (variable in capital_components) {
+    apply_clean_rule(paste0("N05_", variable), variable,
+      rhfs[[variable]] == -8 & rhfs$CAPEX_R >= 0, 0, "-8")
+  }
+  
+  # The existing cleaning made COMMRENT and OPEX_R explicitly zero on one row
+  # whose published cap rate is still -9. Validate the four-input formula using
+  # observed rates, including legitimate negative rates. Ratios have 4 decimals.
+  caprate_inputs <- rhfs$TOTCOLL >= 0 & rhfs$COMMRENT >= 0 &
+    rhfs$OPEX_R >= 0 & rhfs$MRKTVAL_R > 0
+  caprate_value <- (rhfs$TOTCOLL + rhfs$COMMRENT - rhfs$OPEX_R) /
+    rhfs$MRKTVAL_R
+  caprate_rows <- which(caprate_inputs &
+    as.character(rhfs$CAPRATE_R) %in% c("-8", "-9"))
+  apply_clean_rule("N06_CAPRATE_R", "CAPRATE_R",
+    seq_len(nrow(rhfs)) %in% caprate_rows,
+    round(caprate_value[caprate_rows], 4))
+  
+  rhfs_new_text <- function(x) {
+    if (!length(x)) return(character())
+    if (is.factor(x)) return(as.character(x))
+    if (is.numeric(x)) {
+      out <- sprintf("%.17g", x)
+      out[is.na(x)] <- NA_character_
+      return(out)
+    }
+    as.character(x)
+  }
+  rhfs_new_apply <- function(rule, variable, guard, replacement, expected) {
+    rows <- which(guard %in% TRUE)
+    before <- rhfs_new_text(rhfs[[variable]][rows])
+    apply_clean_rule(rule, variable, guard, replacement, expected)
+    if (!length(rows)) return(invisible(0L))
+    after <- rhfs_new_text(rhfs[[variable]][rows])
+    if (anyNA(after) || any(before == after)) {
+      stop(rule, ": cell did not receive its replacement in ", variable,
+           "; CONTROLPUF: ", paste(head(rhfs$CONTROLPUF[rows], 20),
+                                   collapse = ", "))
+    }
+    invisible(length(rows))
+  }
+  
+  # Codebook: CASHDWN (Q4b1) was asked only for 2019-2024 acquisitions.
+  # YRPROPACQ_R bands 3-11 are 2018 or earlier. Retain the actual unknown
+  # down-payment answer; this factor level records why it was not asked.
+  cashdown_old_label <- "Acquired before 2019; cash down question inapplicable"
+  rhfs_new_apply("S24_CASHDWN_OLD", "CASHDWN",
+    as.character(rhfs$CASHDWN) == "-8" &
+      as.character(rhfs$YRPROPACQ_R) %in% as.character(3:11),
+    cashdown_old_label, "-8")
+  
+  # Q27b/d ask for the first debt's amount/balance; Q27e/f separately ask the
+  # amounts for a home-equity line or loan (DEBT1=3). The HELOC-specific values
+  # are unavailable in the PUF. The two existing factor columns remain factors.
+  mortamt_heloc_label <-
+    "First debt is a home equity line or loan; Q27b amount not recorded in PUF"
+  outbal_heloc_label <-
+    "First debt is a home equity line or loan; Q27d balance not recorded in PUF"
+  rhfs_new_apply("S25_MORTAMT_HELOC", "MORTAMT_R",
+    as.character(rhfs$MORTAMT_R) == "-8" &
+      as.character(rhfs$DEBT1) == "3",
+    mortamt_heloc_label, "-8")
+  rhfs_new_apply("S26_OUTBAL_HELOC", "OUTBAL_R",
+    as.character(rhfs$OUTBAL_R) == "-8" &
+      as.character(rhfs$DEBT1) == "3",
+    outbal_heloc_label, "-8")
+  
+  # Q16 item -8 means Not Applicable. The published OPEX_R excludes property
+  # taxes; check its observed sum and the published per-unit ratio before
+  # reconstructing any zero totals. No component -9 is treated as zero.
+  opex_items_new <- c(
+    "OPPAY", "OPINSUR", "OPELGAS", "OPWTRSWR", "OPREP",
+    "OPMNG", "OPPROTH", "OPSECUR", "OPLAND", "OPOTHEX"
+  )
+  opex_matrix_new <- as.matrix(rhfs[opex_items_new])
+  opex_complete_new <- rowSums(!is.na(opex_matrix_new) &
+    (opex_matrix_new == -8 | opex_matrix_new >= 0)) == length(opex_items_new)
+  opex_sum_new <- rowSums(pmax(opex_matrix_new, 0), na.rm = TRUE)
+  
+  # Require a respondent able to answer 2023 finances and at least one explicit
+  # item zero. All--8 item rows and unknown PROPANS remain unresolved.
+  opex_zero_guard_new <- as.character(rhfs$PROPANS) == "1" &
+    rhfs$NUMUNITS_R > 0 & rhfs$OPEX_R == -9 &
+    rhfs$OPEXPU_R == -9 & opex_complete_new &
+    rowSums(opex_matrix_new == 0, na.rm = TRUE) >= 1L &
+    opex_sum_new == 0
+  rhfs_new_apply("N07_OPEX_R_ZERO", "OPEX_R",
+                 opex_zero_guard_new, 0, "-9")
+  rhfs_new_apply("N08_OPEXPU_R_ZERO", "OPEXPU_R",
+                 opex_zero_guard_new, 0, "-9")
+  
+  # Once the guarded total is zero, each Not Applicable Q16 item contributes 0.
+  for (variable in opex_items_new) {
+    rhfs_new_apply(paste0("N09_", variable), variable,
+      opex_zero_guard_new & rhfs[[variable]] == -8, 0, "-8")
+  }
+  
+  
+  # Directly imputing some CAPRATE_R values that were not imputable before some 
+  # of the previous direct imputations were done.
+  caprate_followup_inputs <- rhfs$TOTCOLL >= 0 & rhfs$COMMRENT >= 0 &
+    rhfs$OPEX_R >= 0 & rhfs$MRKTVAL_R > 0
+  caprate_followup_value <- (rhfs$TOTCOLL + rhfs$COMMRENT -
+                               rhfs$OPEX_R) / rhfs$MRKTVAL_R
+  
+  # Restrict changes to -9 rates with all four reported formula inputs.
+  caprate_followup_rows <- which(caprate_followup_inputs &
+    as.character(rhfs$CAPRATE_R) == "-9")
+  apply_clean_rule(
+    "N10_CAPRATE_R_AFTER_OPEX", "CAPRATE_R",
+    seq_len(nrow(rhfs)) %in% caprate_followup_rows,
+    round(caprate_followup_value[caprate_followup_rows], 4), "-9"
+  )
+
+
+
+  write.csv(rhfs, "RHFS-2024-Cleaned.csv", row.names = FALSE)
+  saveRDS(rhfs, file = "rhfs.rds")
+} else{
+  rhfs <- readRDS("rhfs.rds")
 }
-
-# Codebook: CASHDWN (Q4b1) was asked only for 2019-2024 acquisitions.
-# YRPROPACQ_R bands 3-11 are 2018 or earlier. Retain the actual unknown
-# down-payment answer; this factor level records why it was not asked.
-cashdown_old_label <- "Acquired before 2019; cash down question inapplicable"
-rhfs_new_apply("S24_CASHDWN_OLD", "CASHDWN",
-  as.character(rhfs$CASHDWN) == "-8" &
-    as.character(rhfs$YRPROPACQ_R) %in% as.character(3:11),
-  cashdown_old_label, "-8")
-
-# Q27b/d ask for the first debt's amount/balance; Q27e/f separately ask the
-# amounts for a home-equity line or loan (DEBT1=3). The HELOC-specific values
-# are unavailable in the PUF. The two existing factor columns remain factors.
-mortamt_heloc_label <-
-  "First debt is a home equity line or loan; Q27b amount not recorded in PUF"
-outbal_heloc_label <-
-  "First debt is a home equity line or loan; Q27d balance not recorded in PUF"
-rhfs_new_apply("S25_MORTAMT_HELOC", "MORTAMT_R",
-  as.character(rhfs$MORTAMT_R) == "-8" &
-    as.character(rhfs$DEBT1) == "3",
-  mortamt_heloc_label, "-8")
-rhfs_new_apply("S26_OUTBAL_HELOC", "OUTBAL_R",
-  as.character(rhfs$OUTBAL_R) == "-8" &
-    as.character(rhfs$DEBT1) == "3",
-  outbal_heloc_label, "-8")
-
-# Q16 item -8 means Not Applicable. The published OPEX_R excludes property
-# taxes; check its observed sum and the published per-unit ratio before
-# reconstructing any zero totals. No component -9 is treated as zero.
-opex_items_new <- c(
-  "OPPAY", "OPINSUR", "OPELGAS", "OPWTRSWR", "OPREP",
-  "OPMNG", "OPPROTH", "OPSECUR", "OPLAND", "OPOTHEX"
-)
-opex_matrix_new <- as.matrix(rhfs[opex_items_new])
-opex_complete_new <- rowSums(!is.na(opex_matrix_new) &
-  (opex_matrix_new == -8 | opex_matrix_new >= 0)) == length(opex_items_new)
-opex_sum_new <- rowSums(pmax(opex_matrix_new, 0), na.rm = TRUE)
-
-# Require a respondent able to answer 2023 finances and at least one explicit
-# item zero. All--8 item rows and unknown PROPANS remain unresolved.
-opex_zero_guard_new <- as.character(rhfs$PROPANS) == "1" &
-  rhfs$NUMUNITS_R > 0 & rhfs$OPEX_R == -9 &
-  rhfs$OPEXPU_R == -9 & opex_complete_new &
-  rowSums(opex_matrix_new == 0, na.rm = TRUE) >= 1L &
-  opex_sum_new == 0
-rhfs_new_apply("N07_OPEX_R_ZERO", "OPEX_R",
-               opex_zero_guard_new, 0, "-9")
-rhfs_new_apply("N08_OPEXPU_R_ZERO", "OPEXPU_R",
-               opex_zero_guard_new, 0, "-9")
-
-# Once the guarded total is zero, each Not Applicable Q16 item contributes 0.
-for (variable in opex_items_new) {
-  rhfs_new_apply(paste0("N09_", variable), variable,
-    opex_zero_guard_new & rhfs[[variable]] == -8, 0, "-8")
-}
-
-
-# Directly imputing some CAPRATE_R values that were not imputable before some 
-# of the previous direct imputations were done.
-caprate_followup_inputs <- rhfs$TOTCOLL >= 0 & rhfs$COMMRENT >= 0 &
-  rhfs$OPEX_R >= 0 & rhfs$MRKTVAL_R > 0
-caprate_followup_value <- (rhfs$TOTCOLL + rhfs$COMMRENT -
-                             rhfs$OPEX_R) / rhfs$MRKTVAL_R
-
-# Restrict changes to -9 rates with all four reported formula inputs.
-caprate_followup_rows <- which(caprate_followup_inputs &
-  as.character(rhfs$CAPRATE_R) == "-9")
-apply_clean_rule(
-  "N10_CAPRATE_R_AFTER_OPEX", "CAPRATE_R",
-  seq_len(nrow(rhfs)) %in% caprate_followup_rows,
-  round(caprate_followup_value[caprate_followup_rows], 4), "-9"
-)
-
-
-
-write.csv(rhfs, "RHFS-2024-Cleaned.csv", row.names = FALSE)
-saveRDS(rhfs, file = "rhfs.rds")
 ```
 
 ```{r mice Multi-unit Imputations}
@@ -1517,8 +1521,20 @@ df |>
     moe = properties_se * 1.645 # 90% margin of error
   )
 
+# Cuts df down to the new scope of first, multi-unit properties only, and
+# second, no assisted living or military properties.
+df <- df |>
+  filter(
+    NUMUNITS_R > 1,
+    OUTCOME != "Assisted living limited interview; self response",
+    OUTCOME != "Assisted living limited interview; field interview",
+    OUTCOME != "Military limited field interview"
+  )
+
 
 # Same as above, but for the imputed versions of the dataset
+# (not rhfs.imputed, as that variable was used in the "mice Multi-unit
+# Imputations" chunk)
 rhfs.imputed.all <- lapply(rhfsCompleted, \(x)
   x |>
     left_join(
@@ -1539,7 +1555,13 @@ df.imputed <- lapply(rhfs.imputed.all, \(x)
       type = "successive-difference",
       combined_weights = TRUE,
       mse = TRUE
-    )
+    ) |>
+    filter(
+      NUMUNITS_R > 1,
+      OUTCOME != "Assisted living limited interview; self response",
+      OUTCOME != "Assisted living limited interview; field interview",
+      OUTCOME != "Military limited field interview"
+      )
 )
 ```
 
