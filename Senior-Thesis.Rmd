@@ -1574,11 +1574,1228 @@ df.imputed <- lapply(rhfs.imputed.all, \(x)
 ```
 
 ```{r 5 Best Multi-unit Models—Imputed}
+# ==============================================================================
+# 5 Best Multi-unit Models—Imputed (6 Distinct, Defensible Inferential Ideas)
+# Built strictly on top of `df.imputed` from preceding chunks (never overwritten)
+# ==============================================================================
 
+library(survey)
+library(splines)
+library(parallel)
+
+# ------------------------------------------------------------------------------
+# 1. Shared Utilities: Parallel Cluster, Sentinel/Skip Auditing, Recoding,
+#    Pooling & Diagnostics
+# ------------------------------------------------------------------------------
+
+N_CORES <- parallel::detectCores(logical = TRUE)
+N_CORES <- if (is.na(N_CORES) || N_CORES <= 1L) 1L else min(3L, as.integer(N_CORES - 1L))
+
+if (exists(".mi_cluster_state", inherits = FALSE) && !is.null(.mi_cluster_state$cl)) {
+  try(parallel::stopCluster(.mi_cluster_state$cl), silent = TRUE)
+}
+.mi_cluster_state <- new.env(parent = emptyenv())
+.mi_cluster_state$cl <- NULL
+reg.finalizer(.mi_cluster_state, function(e) {
+  if (!is.null(e$cl)) try(parallel::stopCluster(e$cl), silent = TRUE)
+}, onexit = TRUE)
+
+stop_mi_cluster <- function() {
+  if (!is.null(.mi_cluster_state$cl)) {
+    try(parallel::stopCluster(.mi_cluster_state$cl), silent = TRUE)
+    .mi_cluster_state$cl <- NULL
+  }
+  invisible(NULL)
+}
+
+start_mi_cluster <- function(export_fns = character(0), envir = parent.frame()) {
+  stop_mi_cluster()
+  if (N_CORES <= 1L) return(invisible(NULL))
+  cl <- parallel::makeCluster(N_CORES)
+  parallel::clusterEvalQ(cl, {
+    suppressPackageStartupMessages({
+      library(survey)
+      library(splines)
+      library(dplyr)
+      library(srvyr)
+    })
+  })
+  # Forward survey.* and contrasts options so worker fits match master exactly
+  fwd_opts <- options()[grep("^(survey\\.|contrasts$)", names(options()))]
+  if (length(fwd_opts) > 0L) {
+    parallel::clusterCall(cl, base::options, fwd_opts)
+  }
+  if (length(export_fns) > 0L) {
+    clean_env <- new.env(parent = emptyenv())
+    for (nm in export_fns) {
+      fn <- get(nm, envir = envir)
+      if (is.function(fn)) environment(fn) <- .GlobalEnv
+      assign(nm, fn, envir = clean_env)
+    }
+    parallel::clusterExport(cl, varlist = export_fns, envir = clean_env)
+  }
+  .mi_cluster_state$cl <- cl
+  invisible(cl)
+}
+
+mi_lapply <- function(X, FUN, ...) {
+  cl <- .mi_cluster_state$cl
+  if (!is.null(cl) && length(X) > 1L) {
+    fn <- match.fun(FUN)
+    environment(fn) <- .GlobalEnv
+    parallel::parLapply(cl, X, fn, ...)
+  } else {
+    lapply(X, FUN, ...)
+  }
+}
+
+subset_stratum_design <- function(des, stratum) {
+  subset(des, as.character(NUMCAT_R) == stratum)
+}
+
+STRATA_LEVELS <- c("2-4 Units", "5-24 Units", "25-49 Units", "50+ Units")
+
+# Fixed stratum-specific RCONTROL contrasts (unchanged count scale; constant
+# across all 50 completions within each NUMCAT_R stratum).
+# Primary contrast compares a representative positive count (~median positive
+# count in each stratum) against RCONTROL = 0; secondary contrast in 50+ Units
+# evaluates an intensity difference among positive-RCONTROL properties.
+STRATUM_CONTRASTS <- list(
+  "2-4 Units" = list(
+    list(label = "RCONTROL 3 vs 0 (hurdle + count)", x1 = 3, x0 = 0,
+         side1_lo = 1, side1_hi = Inf, side0_lo = 0, side0_hi = 0)
+  ),
+  "5-24 Units" = list(
+    list(label = "RCONTROL 12 vs 0 (hurdle + count)", x1 = 12, x0 = 0,
+         side1_lo = 1, side1_hi = Inf, side0_lo = 0, side0_hi = 0)
+  ),
+  "25-49 Units" = list(
+    list(label = "RCONTROL 35 vs 0 (hurdle + count)", x1 = 35, x0 = 0,
+         side1_lo = 1, side1_hi = Inf, side0_lo = 0, side0_hi = 0)
+  ),
+  "50+ Units" = list(
+    list(label = "RCONTROL 88 vs 0 (hurdle + count)", x1 = 88, x0 = 0,
+         side1_lo = 1, side1_hi = Inf, side0_lo = 0, side0_hi = 0),
+    list(label = "RCONTROL 160 vs 40 (positive intensity)", x1 = 160, x0 = 40,
+         side1_lo = 100, side1_hi = Inf, side0_lo = 1, side0_hi = 99)
+  )
+)
+
+# Identify -8, -9, and non-numeric descriptive structural-skip labels
+is_code_val <- function(x, code) {
+  ch <- trimws(as.character(x))
+  !is.na(ch) & ch %in% as.character(code)
+}
+
+is_skip_label <- function(x) {
+  ch <- trimws(as.character(x))
+  !is.na(ch) & !grepl("^[+-]?[0-9]+(\\.[0-9]+)?$", ch)
+}
+
+audit_sentinels_one_imputation <- function(des, vars, strata) {
+  d <- des$variables
+  nc <- as.character(d$NUMCAT_R)
+  res <- vector("list", length(strata))
+  for (si in seq_along(strata)) {
+    sub_d <- d[nc == strata[si], , drop = FALSE]
+    mat <- matrix(0L, nrow = length(vars), ncol = 4L)
+    for (vi in seq_along(vars)) {
+      v <- vars[vi]
+      x <- sub_d[[v]]
+      mat[vi, 1L] <- sum(is_code_val(x, -8))
+      mat[vi, 2L] <- sum(is_code_val(x, -9))
+      mat[vi, 3L] <- if (v %in% c("NUMCAT_R", "OUTCOME")) 0L else sum(is_skip_label(x))
+      mat[vi, 4L] <- sum(is.na(x))
+    }
+    res[[si]] <- mat
+  }
+  res
+}
+
+# Audit a vector of variables across all m completions inside df.imputed
+audit_sentinels_mi <- function(design_list, vars, strata = STRATA_LEVELS) {
+  per_m <- mi_lapply(design_list, audit_sentinels_one_imputation, vars = vars, strata = strata)
+  out <- list()
+  for (si in seq_along(strata)) {
+    for (vi in seq_along(vars)) {
+      n8  <- vapply(per_m, function(x) x[[si]][vi, 1L], integer(1))
+      n9  <- vapply(per_m, function(x) x[[si]][vi, 2L], integer(1))
+      nsk <- vapply(per_m, function(x) x[[si]][vi, 3L], integer(1))
+      nna <- vapply(per_m, function(x) x[[si]][vi, 4L], integer(1))
+      out[[length(out) + 1L]] <- tibble(
+        NUMCAT_R = strata[si],
+        variable = vars[vi],
+        n_minus8_min = min(n8), n_minus8_max = max(n8),
+        n_minus9_min = min(n9), n_minus9_max = max(n9),
+        n_skip_lbl_min = min(nsk), n_skip_lbl_max = max(nsk),
+        n_na_min = min(nna), n_na_max = max(nna)
+      )
+    }
+  }
+  bind_rows(out)
+}
+
+# Clean numeric variable: -9 -> NA; -8/skip -> NA or 0 depending on questionnaire rule
+clean_num_var <- function(x, skip_to_zero = FALSE) {
+  ch <- trimws(as.character(x))
+  neg9 <- is_code_val(ch, -9)
+  neg8 <- is_code_val(ch, -8)
+  skip <- is_skip_label(ch)
+  val  <- suppressWarnings(as.numeric(ch))
+  val[neg9] <- NA_real_
+  if (skip_to_zero) {
+    val[neg8 | skip] <- 0
+  } else {
+    val[neg8 | skip] <- NA_real_
+  }
+  val
+}
+
+# Clean coded categorical variable: -9, -8, and descriptive skip labels -> NA
+# (unless preserve_skip_level = TRUE when structural skip is a valid group)
+clean_code_chr <- function(x, preserve_skip_level = FALSE) {
+  ch <- trimws(as.character(x))
+  ch[is_code_val(ch, -9)] <- NA_character_
+  if (preserve_skip_level) {
+    ch[is_code_val(ch, -8) | is_skip_label(ch)] <- "Structural_Skip"
+  } else {
+    ch[is_code_val(ch, -8) | is_skip_label(ch)] <- NA_character_
+  }
+  ch
+}
+
+# Build a derived survey design copy with deterministic, cross-imputation
+# consistent recodes (NEVER modifies df.imputed in place).
+derive_analysis_design <- function(svy_obj) {
+  d <- svy_obj$variables
+  n <- nrow(d)
+
+  # Core focal and size variables (fully imputed in ordinary multi-unit sample)
+  rc_num    <- suppressWarnings(as.numeric(as.character(d$RCONTROL)))
+  units_num <- suppressWarnings(as.numeric(as.character(d$NUMUNITS_R)))
+  cap_num   <- suppressWarnings(as.numeric(as.character(d$CAPRATE_R)))
+
+  # Building vintage (YRNEWBLG_R: coded decade/era buckets; -9/-8/skip -> NA)
+  # Deterministic 3-level grouping: Pre-1970 (1-3), 1970-1989 (4-5), 1990+ (6+)
+  yr_code <- suppressWarnings(as.numeric(clean_code_chr(d$YRNEWBLG_R)))
+  yr_built_grp <- case_when(
+    is.na(yr_code) ~ NA_character_,
+    yr_code <= 3   ~ "Pre_1970",
+    yr_code <= 5   ~ "1970_1989",
+    TRUE           ~ "1990_Plus"
+  )
+
+  # Commercial space indicator (COMMSPACE: 1 = Yes, 2 = No; -9/-8/skip -> NA)
+  cs_code <- clean_code_chr(d$COMMSPACE)
+  com_space_bin <- case_when(
+    cs_code == "1" ~ "Has_CommSpace",
+    cs_code == "2" ~ "No_CommSpace",
+    TRUE           ~ NA_character_
+  )
+
+  # Multi-building indicator (NUMBLD_R: 1 = 1 building, >=2 = multiple buildings)
+  nb_code <- suppressWarnings(as.numeric(clean_code_chr(d$NUMBLD_R)))
+  multi_bld <- case_when(
+    is.na(nb_code) ~ NA_character_,
+    nb_code == 1   ~ "Single_Bldg",
+    TRUE           ~ "Multi_Bldg"
+  )
+
+  # Ownership entity (OWNENT: 1 = Individual, 2-4 = LLC/LP/LLP, else Corp/REIT/Nonprofit/Other)
+  own_code <- suppressWarnings(as.numeric(clean_code_chr(d$OWNENT)))
+  own_grp <- case_when(
+    is.na(own_code)    ~ NA_character_,
+    own_code == 1      ~ "Individual",
+    own_code %in% 2:4  ~ "LLC_LP_LLP",
+    TRUE               ~ "Corp_REIT_NP_Other"
+  )
+
+  # Professional management (MNGMNT: 1 = Day-to-day manager/firm, 2 = No)
+  mng_code <- clean_code_chr(d$MNGMNT)
+  mng_bin <- case_when(
+    mng_code == "1" ~ "Prof_Managed",
+    mng_code == "2" ~ "Self_Managed",
+    TRUE            ~ NA_character_
+  )
+
+  # How acquired (HOWACQ: 3 = Purchased vs. 1/2/4/5 = Built/Rehab/Inherited/Other)
+  acq_code <- clean_code_chr(d$HOWACQ)
+  acq_bin <- case_when(
+    is.na(acq_code) ~ NA_character_,
+    acq_code == "3" ~ "Purchased",
+    TRUE            ~ "Built_Inherited_Other"
+  )
+
+  # Affordable-housing / government subsidy exposure
+  # Questionnaire: HUDUNITS/LIHTCUNITS -8 indicates not applicable (0 subsidized
+  # units); -9 is unreported. Combine cleanly with RSUBSIDY/GOVBELOW/STLOWINC.
+  hud_u   <- clean_num_var(d$HUDUNITS, skip_to_zero = TRUE)
+  lihtc_u <- clean_num_var(d$LIHTCUNITS, skip_to_zero = TRUE)
+  rsub    <- clean_code_chr(d$RSUBSIDY)
+  govb    <- clean_code_chr(d$GOVBELOW)
+  stli    <- clean_code_chr(d$STLOWINC)
+
+  any_subsidy <- case_when(
+    (!is.na(hud_u) & hud_u > 0) | (!is.na(lihtc_u) & lihtc_u > 0) |
+      (!is.na(rsub) & rsub == "1") | (!is.na(govb) & govb == "1") |
+      (!is.na(stli) & stli == "1") ~ "Subsidized",
+    !is.na(hud_u) & !is.na(lihtc_u) & !is.na(rsub) & !is.na(govb) & !is.na(stli) ~ "Unsubsidized",
+    TRUE ~ NA_character_
+  )
+
+  # Property-tax category (OPTAX_R: ordinal tax brackets; excluded from OPEX_R)
+  # Collapse into 3 deterministic tiers to preserve df in smaller strata.
+  tax_code <- suppressWarnings(as.numeric(clean_code_chr(d$OPTAX_R)))
+  optax_tier <- case_when(
+    is.na(tax_code) ~ NA_character_,
+    tax_code <= 2   ~ "Low_Tax_Tier",
+    tax_code <= 5   ~ "Mid_Tax_Tier",
+    TRUE            ~ "High_Tax_Tier"
+  )
+
+  # Valuation method (HOWMVAL: 7 = Income capitalization -> mechanical cap-rate link)
+  hmv_code <- suppressWarnings(as.numeric(clean_code_chr(d$HOWMVAL)))
+  howmval_grp <- case_when(
+    is.na(hmv_code)          ~ NA_character_,
+    hmv_code == 7            ~ "Income_Cap",
+    hmv_code %in% c(1, 2, 4) ~ "Appraisal_Broker_Sale",
+    TRUE                     ~ "Tax_Owner_Other"
+  )
+  is_inc_cap <- ifelse(is.na(hmv_code), NA_real_, as.numeric(hmv_code == 7))
+
+  # Rent-tier midpoint (from audited LOWRENT and HIRENT) and occupancy rate
+  low_r <- clean_num_var(d$LOWRENT, skip_to_zero = FALSE)
+  hi_r  <- clean_num_var(d$HIRENT,  skip_to_zero = FALSE)
+  rent_mid <- case_when(
+    !is.na(low_r) & !is.na(hi_r) & low_r >= 0 & hi_r >= 0 ~ 0.5 * (low_r + hi_r),
+    !is.na(low_r) & low_r >= 0                            ~ low_r,
+    !is.na(hi_r)  & hi_r >= 0                             ~ hi_r,
+    TRUE                                                  ~ NA_real_
+  )
+  occ_u <- clean_num_var(d$TRENOC_R, skip_to_zero = FALSE)
+  occ_rate <- ifelse(!is.na(occ_u) & !is.na(units_num) & units_num > 0,
+                     pmin(pmax(occ_u / units_num, 0), 1), NA_real_)
+
+  svy_obj |>
+    mutate(
+      CAPRATE_R_num = cap_num,
+      RCONTROL_num  = rc_num,
+      RC_POS        = as.numeric(rc_num > 0),
+      log_units     = log1p(units_num),
+      yr_built_grp  = factor(yr_built_grp, levels = c("Pre_1970", "1970_1989", "1990_Plus")),
+      com_space_bin = factor(com_space_bin, levels = c("No_CommSpace", "Has_CommSpace")),
+      multi_bld     = factor(multi_bld, levels = c("Single_Bldg", "Multi_Bldg")),
+      own_grp       = factor(own_grp, levels = c("Individual", "LLC_LP_LLP", "Corp_REIT_NP_Other")),
+      mng_bin       = factor(mng_bin, levels = c("Self_Managed", "Prof_Managed")),
+      acq_bin       = factor(acq_bin, levels = c("Purchased", "Built_Inherited_Other")),
+      any_subsidy   = factor(any_subsidy, levels = c("Unsubsidized", "Subsidized")),
+      optax_tier    = factor(optax_tier, levels = c("Low_Tax_Tier", "Mid_Tax_Tier", "High_Tax_Tier")),
+      howmval_grp   = factor(howmval_grp, levels = c("Tax_Owner_Other", "Appraisal_Broker_Sale", "Income_Cap")),
+      is_inc_cap    = is_inc_cap,
+      log_rent_mid  = ifelse(!is.na(rent_mid) & rent_mid >= 0, log1p(rent_mid), NA_real_),
+      occ_rate      = occ_rate
+    )
+}
+
+# Exact Barnard-Rubin pooling for a scalar contrast across m completions
+# Matches `rubins_pool(..., barnard_rubin = TRUE)` in Python rebuild.
+pool_scalar_br <- function(Q_vec, U_vec, df_com_vec, scale_factor = 100) {
+  m <- length(Q_vec)
+  if (any(!is.finite(Q_vec)) || any(!is.finite(U_vec)) ||
+      any(U_vec < 0) || any(!is.finite(df_com_vec)) || any(df_com_vec <= 0)) {
+    return(tibble(
+      estimable = FALSE,
+      est_pp = NA_real_, se_pp = NA_real_,
+      ci_lo_pp = NA_real_, ci_hi_pp = NA_real_,
+      within_se_pp = NA_real_, between_se_pp = NA_real_,
+      fmi = NA_real_, df_com_min = suppressWarnings(min(df_com_vec, na.rm = TRUE)),
+      df_br = NA_real_, t_stat = NA_real_, p_value = NA_real_
+    ))
+  }
+  Qs <- Q_vec * scale_factor
+  Us <- U_vec * (scale_factor^2)
+
+  q_bar <- mean(Qs)
+  u_bar <- mean(Us)
+  b_var <- if (m > 1L) stats::var(Qs) else 0
+  t_var <- u_bar + (1 + 1 / m) * b_var
+  se    <- sqrt(t_var)
+
+  r_inc <- if (u_bar > 0) ((1 + 1 / m) * b_var) / u_bar else 0
+  v_old <- if (b_var > 0 && r_inc > 0) (m - 1) * (1 + 1 / r_inc)^2 else Inf
+
+  v_com <- min(df_com_vec) # conservative complete-data residual df across completions
+  lam   <- if (t_var > 0) ((1 + 1 / m) * b_var) / t_var else 0
+  v_obs <- ((v_com + 1) / (v_com + 3)) * v_com * (1 - lam)
+  df_br <- if (is.infinite(v_old)) v_obs else (v_obs * v_old) / (v_obs + v_old)
+
+  fmi   <- (r_inc + 2 / (df_br + 3)) / (r_inc + 1)
+  t_crit <- stats::qt(0.975, df = df_br)
+  t_stat <- q_bar / se
+  p_val  <- 2 * stats::pt(abs(t_stat), df = df_br, lower.tail = FALSE)
+
+  tibble(
+    estimable     = TRUE,
+    est_pp        = q_bar,
+    se_pp         = se,
+    ci_lo_pp      = q_bar - t_crit * se,
+    ci_hi_pp      = q_bar + t_crit * se,
+    within_se_pp  = sqrt(u_bar),
+    between_se_pp = sqrt(b_var),
+    fmi           = fmi,
+    df_com_min    = v_com,
+    df_br         = df_br,
+    t_stat        = t_stat,
+    p_value       = p_val
+  )
+}
+
+# Aligned coefficient-vector pooling across m completions (aligned by term name)
+pool_coef_vector_br <- function(fit_list, df_com_vec) {
+  m <- length(fit_list)
+  term_sets <- lapply(fit_list, function(f) names(coef(f)))
+  common_terms <- Reduce(intersect, term_sets)
+  if (length(common_terms) == 0L) stop("No common coefficient names across completions.")
+
+  res <- lapply(common_terms, function(tm) {
+    q_v <- vapply(fit_list, function(f) {
+      b <- coef(f)[tm]
+      if (is.na(b)) NA_real_ else unname(b)
+    }, numeric(1))
+    u_v <- vapply(fit_list, function(f) {
+      V <- vcov(f)
+      if (!(tm %in% rownames(V))) return(NA_real_)
+      unname(V[tm, tm])
+    }, numeric(1))
+    pool_scalar_br(q_v, u_v, df_com_vec, scale_factor = 1) |>
+      mutate(term = tm, .before = 1)
+  })
+  bind_rows(res)
+}
+
+# Build contrast vector for hurdle + count (RC_POS and RCONTROL_num)
+# Optionally supports interaction with a binary moderator at moderator_val.
+eval_rcontrol_contrast <- function(fit, x1, x0, mod_term = NULL, mod_val = 0) {
+  b <- coef(fit)
+  V <- vcov(fit)
+  cn <- names(b)
+  c_vec <- setNames(rep(0, length(cn)), cn)
+
+  d_pos <- as.numeric(x1 > 0) - as.numeric(x0 > 0)
+  d_cnt <- x1 - x0
+
+  if ("RC_POS" %in% cn)       c_vec["RC_POS"]       <- d_pos
+  if ("RCONTROL_num" %in% cn) c_vec["RCONTROL_num"] <- d_cnt
+
+  if (!is.null(mod_term) && mod_val != 0) {
+    int1 <- paste0("RC_POS:", mod_term)
+    int2 <- paste0(mod_term, ":RC_POS")
+    if (int1 %in% cn) c_vec[int1] <- d_pos * mod_val
+    if (int2 %in% cn) c_vec[int2] <- d_pos * mod_val
+  }
+
+  active <- names(c_vec)[c_vec != 0]
+  if (length(active) == 0L || any(is.na(b[active])) ||
+      !all(active %in% rownames(V))) {
+    return(list(estimable = FALSE, Q = NA_real_, U = NA_real_, reason = "Aliased or missing contrast term"))
+  }
+
+  V_sub <- V[active, active, drop = FALSE]
+  if (any(!is.finite(V_sub))) {
+    return(list(estimable = FALSE, Q = NA_real_, U = NA_real_, reason = "Non-finite replicate covariance"))
+  }
+  c_act <- c_vec[active]
+  Q <- sum(c_act * b[active])
+  U <- as.numeric(t(c_act) %*% V_sub %*% c_act)
+  if (!is.finite(Q) || !is.finite(U) || U <= 0) {
+    return(list(estimable = FALSE, Q = NA_real_, U = NA_real_, reason = "Zero or non-positive contrast variance"))
+  }
+  list(estimable = TRUE, Q = Q, U = U, reason = NA_character_)
+}
+
+# Check NUMUNITS_R overlap across the two sides of a contrast within a stratum
+check_numunits_overlap <- function(design_list, stratum, contrast_spec,
+                                   eligible_ids_list = NULL) {
+  # Summarize overlap across completions (report min/median/max counts)
+  n_side0_all <- integer(length(design_list))
+  n_side1_all <- integer(length(design_list))
+  n_side0_ov  <- integer(length(design_list))
+  n_side1_ov  <- integer(length(design_list))
+  ov_lo <- numeric(length(design_list))
+  ov_hi <- numeric(length(design_list))
+
+  for (m in seq_along(design_list)) {
+    d <- design_list[[m]]$variables
+    sub_d <- d[as.character(d$NUMCAT_R) == stratum, , drop = FALSE]
+    if (!is.null(eligible_ids_list)) {
+      sub_d <- sub_d[sub_d$CONTROLPUF %in% eligible_ids_list[[m]], , drop = FALSE]
+    }
+    rc <- sub_d$RCONTROL_num
+    u  <- suppressWarnings(as.numeric(as.character(sub_d$NUMUNITS_R)))
+    s0 <- !is.na(rc) & rc >= contrast_spec$side0_lo & rc <= contrast_spec$side0_hi
+    s1 <- !is.na(rc) & rc >= contrast_spec$side1_lo & rc <= contrast_spec$side1_hi
+
+    n_side0_all[m] <- sum(s0)
+    n_side1_all[m] <- sum(s1)
+    if (sum(s0) > 0 && sum(s1) > 0) {
+      # Comparable NUMUNITS_R region: intersection of [P5, P95] (or full range if small)
+      r0 <- stats::quantile(u[s0], probs = c(0.05, 0.95), na.rm = TRUE)
+      r1 <- stats::quantile(u[s1], probs = c(0.05, 0.95), na.rm = TRUE)
+      lo <- max(r0[1], r1[1])
+      hi <- min(r0[2], r1[2])
+      ov_lo[m] <- lo
+      ov_hi[m] <- hi
+      if (lo <= hi) {
+        n_side0_ov[m] <- sum(s0 & u >= lo & u <= hi)
+        n_side1_ov[m] <- sum(s1 & u >= lo & u <= hi)
+      }
+    }
+  }
+
+  tibble(
+    NUMCAT_R = stratum,
+    contrast = contrast_spec$label,
+    n_side0_med = median(n_side0_all),
+    n_side1_med = median(n_side1_all),
+    overlap_units_lo_med = median(ov_lo, na.rm = TRUE),
+    overlap_units_hi_med = median(ov_hi, na.rm = TRUE),
+    n_side0_in_overlap_min = min(n_side0_ov),
+    n_side0_in_overlap_med = median(n_side0_ov),
+    n_side1_in_overlap_min = min(n_side1_ov),
+    n_side1_in_overlap_med = median(n_side1_ov),
+    overlap_flag = case_when(
+      min(n_side0_ov) < 15 | min(n_side1_ov) < 15 ~ "SEVERE_LIMITED_OVERLAP",
+      min(n_side0_ov) < 35 | min(n_side1_ov) < 35 ~ "MODERATE_LIMITED_OVERLAP",
+      TRUE ~ "ADEQUATE_OVERLAP"
+    )
+  )
+}
+
+# Worker function for one imputation inside fit_idea_stratum
+fit_one_imputation <- function(item, stratum, formula_obj, vars_needed,
+                               exclude_controlpuf, contrasts_list,
+                               mod_term = NULL, mod_val = 0,
+                               keep_fits = TRUE) {
+  des <- item$des
+  restrict_ids <- item$restrict_ids
+  n_c <- length(contrasts_list)
+
+  nc_chr <- as.character(des$variables$NUMCAT_R)
+  des_st <- if (length(nc_chr) > 0L && all(!is.na(nc_chr) & nc_chr == stratum)) {
+    des
+  } else {
+    subset(des, as.character(NUMCAT_R) == stratum)
+  }
+  d_st <- des_st$variables
+  n_stratum_raw <- as.integer(nrow(d_st))
+
+  keep <- rep(TRUE, n_stratum_raw)
+  for (v in vars_needed) {
+    if (v %in% names(d_st)) keep <- keep & !is.na(d_st[[v]])
+  }
+  if (length(exclude_controlpuf) > 0L) {
+    keep <- keep & !(as.character(d_st$CONTROLPUF) %in% as.character(exclude_controlpuf))
+  }
+  if (!is.null(restrict_ids)) {
+    keep <- keep & (as.character(d_st$CONTROLPUF) %in% as.character(restrict_ids))
+  }
+
+  n_used <- as.integer(sum(keep))
+  elig_ids <- d_st$CONTROLPUF[keep]
+
+  Q_row <- rep(NA_real_, n_c)
+  U_row <- rep(NA_real_, n_c)
+  c_row <- rep(NA_character_, n_c)
+
+  if (n_used < 15L) {
+    return(list(
+      n_stratum_raw = n_stratum_raw, n_used = n_used, eligible_ids = elig_ids,
+      fit = NULL, df_design = 0, df_com = 0, r2_w = 0, max_hat = 0,
+      Q = Q_row, U = U_row, c_reasons = c_row,
+      fail_reason = "Insufficient complete cases (<15)"
+    ))
+  }
+
+  des_est <- if (all(keep)) des_st else subset(des_st, keep)
+  fit <- tryCatch(
+    survey::svyglm(formula_obj, design = des_est, family = stats::gaussian()),
+    error = function(e) e
+  )
+  if (inherits(fit, "error")) {
+    return(list(
+      n_stratum_raw = n_stratum_raw, n_used = n_used, eligible_ids = elig_ids,
+      fit = NULL, df_design = 0, df_com = 0, r2_w = 0, max_hat = 0,
+      Q = Q_row, U = U_row, c_reasons = c_row,
+      fail_reason = conditionMessage(fit)
+    ))
+  }
+
+  deg_des <- as.numeric(survey::degf(des_est))
+  p_rank  <- fit$rank
+  df_com  <- as.numeric(deg_des - (p_rank - 1))
+
+  # Weighted R^2 and max leverage (hat values) for residual/influence diagnostics
+  w_est <- stats::weights(des_est, type = "sampling")
+  y_est <- fit$y
+  yhat  <- stats::fitted(fit)
+  ybar  <- stats::weighted.mean(y_est, w_est)
+  sst   <- sum(w_est * (y_est - ybar)^2)
+  ssr   <- sum(w_est * (y_est - yhat)^2)
+  r2_w    <- if (sst > 0) as.numeric(1 - ssr / sst) else NA_real_
+  max_hat <- as.numeric(max(stats::hatvalues(fit), na.rm = TRUE))
+
+  for (ci in seq_len(n_c)) {
+    cs <- contrasts_list[[ci]]
+    ev <- eval_rcontrol_contrast(fit, cs$x1, cs$x0, mod_term = mod_term, mod_val = mod_val)
+    if (ev$estimable) {
+      Q_row[ci] <- ev$Q
+      U_row[ci] <- ev$U
+    } else {
+      c_row[ci] <- ev$reason
+    }
+  }
+
+  list(
+    n_stratum_raw = n_stratum_raw, n_used = n_used, eligible_ids = elig_ids,
+    fit = if (keep_fits) fit else NULL,
+    df_design = deg_des, df_com = df_com, r2_w = r2_w, max_hat = max_hat,
+    Q = Q_row, U = U_row, c_reasons = c_row, fail_reason = ""
+  )
+}
+
+# Fit one stratum-specific formula across all 50 completions, returning
+# pooled contrasts, exclusion counts, overlap diagnostics, and fit diagnostics.
+fit_idea_stratum <- function(design_list, stratum, formula_obj,
+                             contrasts_list = STRATUM_CONTRASTS[[stratum]],
+                             exclude_controlpuf = character(0),
+                             restrict_ids_list = NULL,
+                             mod_term = NULL, mod_val = 0,
+                             keep_fits = TRUE) {
+  m_total <- length(design_list)
+  vars_needed <- unique(c("CAPRATE_R_num", "RCONTROL_num", "RC_POS", all.vars(formula_obj)))
+  n_c <- length(contrasts_list)
+
+  fml_clean <- formula_obj
+  environment(fml_clean) <- .GlobalEnv
+
+  items <- lapply(seq_len(m_total), function(m) {
+    list(
+      des = design_list[[m]],
+      restrict_ids = if (is.null(restrict_ids_list)) NULL else restrict_ids_list[[m]]
+    )
+  })
+
+  per_m <- mi_lapply(
+    items, fit_one_imputation,
+    stratum = stratum, formula_obj = fml_clean, vars_needed = vars_needed,
+    exclude_controlpuf = exclude_controlpuf, contrasts_list = contrasts_list,
+    mod_term = mod_term, mod_val = mod_val, keep_fits = keep_fits
+  )
+
+  n_stratum_raw <- vapply(per_m, `[[`, integer(1), "n_stratum_raw")
+  n_used        <- vapply(per_m, `[[`, integer(1), "n_used")
+  df_design_v   <- vapply(per_m, `[[`, numeric(1), "df_design")
+  df_com_v      <- vapply(per_m, `[[`, numeric(1), "df_com")
+  max_hat_v     <- vapply(per_m, `[[`, numeric(1), "max_hat")
+  r2_w_v        <- vapply(per_m, `[[`, numeric(1), "r2_w")
+  eligible_ids  <- lapply(per_m, `[[`, "eligible_ids")
+  fit_list      <- lapply(per_m, `[[`, "fit")
+  fail_reasons  <- vapply(per_m, `[[`, character(1), "fail_reason")
+
+  Q_mat     <- do.call(rbind, lapply(per_m, `[[`, "Q"))
+  U_mat     <- do.call(rbind, lapply(per_m, `[[`, "U"))
+  c_reasons <- do.call(rbind, lapply(per_m, `[[`, "c_reasons"))
+
+  pooled_rows <- lapply(seq_len(n_c), function(ci) {
+    cs <- contrasts_list[[ci]]
+    pr <- pool_scalar_br(Q_mat[, ci], U_mat[, ci], df_com_v, scale_factor = 100)
+    diag_msg <- unique(na.omit(c(fail_reasons[nzchar(fail_reasons)], c_reasons[, ci])))
+    if (any(df_com_v <= 0, na.rm = TRUE)) {
+      diag_msg <- unique(c(diag_msg, "Non-positive survey residual df in >=1 completion"))
+    }
+    pr |>
+      mutate(
+        NUMCAT_R = stratum,
+        contrast = cs$label,
+        n_raw = median(n_stratum_raw),
+        n_used_min = min(n_used),
+        n_used_med = median(n_used),
+        n_excluded_max = max(n_stratum_raw - n_used),
+        r2_w_med = median(r2_w_v, na.rm = TRUE),
+        max_hat_med = median(max_hat_v, na.rm = TRUE),
+        diagnostic_note = ifelse(length(diag_msg) == 0L, "OK", paste(diag_msg, collapse = "; ")),
+        .before = 1
+      )
+  })
+
+  overlap_rows <- lapply(contrasts_list, function(cs) {
+    check_numunits_overlap(design_list, stratum, cs, eligible_ids_list = eligible_ids)
+  })
+
+  list(
+    pooled       = bind_rows(pooled_rows),
+    overlap      = bind_rows(overlap_rows),
+    eligible_ids = eligible_ids,
+    fits         = fit_list,
+    df_com       = df_com_v
+  )
+}
+
+# Identify consistent high-influence / extreme-outlier CONTROLPUF IDs across
+# all 50 completions for a given stratum and baseline formula.
+# Rule: Flag any CONTROLPUF whose absolute studentized residual > 4 OR weighted
+# Cook's distance > 4 / n_used in at least 50% of the 50 completions (ensures
+# cross-imputation stability and removes structural bottomcode artifacts like
+# CONTROLPUF == 103884 while keeping removals identical across all 50 draws).
+identify_consistent_outliers <- function(fit_list, design_list, stratum,
+                                         eligible_ids_list,
+                                         resid_thresh = 4,
+                                         prop_imputations = 0.50) {
+  m_total <- length(fit_list)
+  flag_counts <- list()
+
+  for (m in seq_len(m_total)) {
+    fit <- fit_list[[m]]
+    if (is.null(fit)) next
+    ids <- as.character(eligible_ids_list[[m]])
+    n_m <- length(ids)
+    r_std <- tryCatch(stats::rstandard(fit), error = function(e) rep(NA_real_, n_m))
+    cd    <- tryCatch(stats::cooks.distance(fit), error = function(e) rep(NA_real_, n_m))
+    flagged <- ids[(!is.na(r_std) & abs(r_std) > resid_thresh) |
+                   (!is.na(cd) & cd > (4 / n_m))]
+    for (id in flagged) {
+      flag_counts[[id]] <- (flag_counts[[id]] %||% 0L) + 1L
+    }
+  }
+
+  if (length(flag_counts) == 0L) return(character(0))
+  cnt_vec <- unlist(flag_counts)
+  names(cnt_vec)[cnt_vec >= ceiling(prop_imputations * m_total)]
+}
+
+# ------------------------------------------------------------------------------
+# 2. Construct Derived Survey Designs & Run Global Sentinel/Skip Audit
+# ------------------------------------------------------------------------------
+
+start_mi_cluster(c(
+  "is_code_val", "is_skip_label", "clean_num_var", "clean_code_chr",
+  "derive_analysis_design", "audit_sentinels_one_imputation",
+  "eval_rcontrol_contrast", "fit_one_imputation", "subset_stratum_design"
+))
+
+df.imputed.work <- mi_lapply(df.imputed, derive_analysis_design)
+
+df.imputed.work.by_stratum <- setNames(
+  lapply(STRATA_LEVELS, function(st) {
+    mi_lapply(df.imputed.work, subset_stratum_design, stratum = st)
+  }),
+  STRATA_LEVELS
+)
+
+audit_vars <- c(
+  "CAPRATE_R", "RCONTROL", "NUMUNITS_R", "YRNEWBLG_R", "COMMSPACE", "NUMBLD_R",
+  "OWNENT", "MNGMNT", "HOWACQ", "HUDUNITS", "LIHTCUNITS", "RSUBSIDY",
+  "GOVBELOW", "STLOWINC", "OPTAX_R", "HOWMVAL", "LOWRENT", "HIRENT", "TRENOC_R"
+)
+sentinel_audit_tbl <- audit_sentinels_mi(df.imputed.work, audit_vars)
+print(sentinel_audit_tbl, n = Inf)
+
+# ------------------------------------------------------------------------------
+# 3. Define the 6 Retained Inferential Ideas (Stratum-Specific Formulas)
+#    All omit TOTCOLL, COMMRENT, OPEX_R, MRKTVAL_R, direct recodes/components,
+#    and omit RCONTROL / NUMUNITS_R.
+# ------------------------------------------------------------------------------
+
+RETAINED_IDEAS <- list(
+  M1_Size_Hurdle = list(
+    title = "Idea 1: Size-Adjusted Hurdle & Count Intensity Baseline",
+    formulas = list(
+      "2-4 Units"   = CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units,
+      "5-24 Units"  = CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units,
+      "25-49 Units" = CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units,
+      "50+ Units"   = CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units
+    )
+  ),
+  M2_Physical_Vintage = list(
+    title = "Idea 2: Physical Vintage & Building-Stock Confounding",
+    formulas = list(
+      "2-4 Units"   = CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units + yr_built_grp + com_space_bin,
+      "5-24 Units"  = CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units + yr_built_grp + com_space_bin + multi_bld,
+      "25-49 Units" = CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units + yr_built_grp + com_space_bin + multi_bld,
+      "50+ Units"   = CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units + yr_built_grp + com_space_bin + multi_bld
+    )
+  ),
+  M3_Owner_Governance = list(
+    title = "Idea 3: Ownership Entity, Professional Management & Acquisition Regime",
+    formulas = list(
+      "2-4 Units"   = CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units + own_grp + mng_bin,
+      "5-24 Units"  = CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units + own_grp + mng_bin + acq_bin,
+      "25-49 Units" = CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units + own_grp + mng_bin + acq_bin,
+      "50+ Units"   = CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units + own_grp + mng_bin + acq_bin
+    )
+  ),
+  M4_Policy_Tax_Regime = list(
+    title = "Idea 4: Affordable-Housing Subsidy Stacking & Property-Tax Regime",
+    formulas = list(
+      "2-4 Units"   = CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units + any_subsidy + optax_tier,
+      "5-24 Units"  = CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units + yr_built_grp + any_subsidy + optax_tier,
+      "25-49 Units" = CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units + yr_built_grp + any_subsidy + optax_tier,
+      "50+ Units"   = CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units + yr_built_grp + any_subsidy + optax_tier
+    )
+  ),
+  M5_Valuation_Mechanics = list(
+    title = "Idea 5: Valuation-Method Mechanics (HOWMVAL) & Nonlinear Size Control",
+    formulas = list(
+      "2-4 Units"   = CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units + howmval_grp,
+      "5-24 Units"  = CAPRATE_R_num ~ RC_POS + RCONTROL_num + splines::ns(log_units, df = 2) + howmval_grp,
+      "25-49 Units" = CAPRATE_R_num ~ RC_POS + RCONTROL_num + splines::ns(log_units, df = 2) + howmval_grp,
+      "50+ Units"   = CAPRATE_R_num ~ RC_POS + RCONTROL_num + splines::ns(log_units, df = 2) + howmval_grp
+    )
+  ),
+  M6_RentTier_Occupancy = list(
+    title = "Idea 6: Direct-Yield Comparison Conditional on Rent Tier & Occupancy",
+    formulas = list(
+      "2-4 Units"   = CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units + yr_built_grp + log_rent_mid + occ_rate,
+      "5-24 Units"  = CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units + yr_built_grp + log_rent_mid + occ_rate,
+      "25-49 Units" = CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units + yr_built_grp + log_rent_mid + occ_rate,
+      "50+ Units"   = CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units + yr_built_grp + log_rent_mid + occ_rate
+    )
+  )
+)
+
+# ------------------------------------------------------------------------------
+# 4. Fit All Retained Ideas (Before & After Consistent-CONTROLPUF Outlier Filter)
+# ------------------------------------------------------------------------------
+
+retained_results      <- list()
+retained_summary_list <- list()
+retained_overlap_list <- list()
+retained_outlier_log  <- list()
+
+for (idea_id in names(RETAINED_IDEAS)) {
+  spec <- RETAINED_IDEAS[[idea_id]]
+  retained_results[[idea_id]] <- list()
+
+  for (st in STRATA_LEVELS) {
+    fml <- spec$formulas[[st]]
+    st_designs <- df.imputed.work.by_stratum[[st]]
+
+    # (a) Full eligible sample fit
+    res_full <- fit_idea_stratum(st_designs, stratum = st, formula_obj = fml)
+
+    # (b) Identify model-specific consistent outliers/high-leverage CONTROLPUFs
+    out_ids <- identify_consistent_outliers(
+      fit_list = res_full$fits,
+      design_list = df.imputed.work,
+      stratum = st,
+      eligible_ids_list = res_full$eligible_ids,
+      resid_thresh = 4,
+      prop_imputations = 0.50
+    )
+
+    # (c) Refit with identical CONTROLPUF exclusion mask across all 50 completions
+    if (length(out_ids) > 0L) {
+      res_trim <- fit_idea_stratum(
+        st_designs,
+        stratum = st,
+        formula_obj = fml,
+        exclude_controlpuf = out_ids
+      )
+    } else {
+      res_trim <- res_full
+    }
+    
+    # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # 
+    if (length(out_ids) > 0L) {
+      res_trim <- fit_idea_stratum(
+        st_designs,
+        stratum = st,
+        formula_obj = fml,
+        exclude_controlpuf = out_ids
+      )
+    } else {
+      res_trim <- res_full
+    }
+
+    res_full$fits <- NULL
+    res_trim$fits <- res_trim$fits[1L]
+    gc(FALSE)
+
+    retained_results[[idea_id]][[st]] <- list(
+      full = res_full,
+      trimmed = res_trim,
+      excluded_outliers = out_ids
+    )
+    # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # 
+    
+    retained_results[[idea_id]][[st]] <- list(
+      full = res_full,
+      trimmed = res_trim,
+      excluded_outliers = out_ids
+    )
+
+    retained_summary_list[[length(retained_summary_list) + 1L]] <- bind_rows(
+      res_full$pooled |> mutate(idea = idea_id, sample_version = "Before_Outlier_Excl", .before = 1),
+      res_trim$pooled |> mutate(idea = idea_id, sample_version = "After_Outlier_Excl",  .before = 1)
+    )
+    retained_overlap_list[[length(retained_overlap_list) + 1L]] <-
+      res_full$overlap |> mutate(idea = idea_id, .before = 1)
+    retained_outlier_log[[length(retained_outlier_log) + 1L]] <- tibble(
+      idea = idea_id,
+      NUMCAT_R = st,
+      n_consistent_outliers = length(out_ids),
+      outlier_controlpufs = paste(out_ids, collapse = ", ")
+    )
+  }
+}
+
+best_models_table <- bind_rows(retained_summary_list)
+best_overlap_table <- bind_rows(retained_overlap_list)
+best_outlier_table <- bind_rows(retained_outlier_log)
+
+cat("\n=== POOLED RCONTROL CONTRASTS (CAP-RATE PERCENTAGE POINTS, 95% BR CI) ===\n")
+print(best_models_table, n = Inf)
+
+cat("\n=== NUMUNITS_R OVERLAP DIAGNOSTICS ACROSS CONTRAST SIDES ===\n")
+print(best_overlap_table, n = Inf)
+
+cat("\n=== CONSISTENT-CONTROLPUF OUTLIER / HIGH-LEVERAGE EXCLUSION LOG ===\n")
+print(best_outlier_table, n = Inf)
+
+# ------------------------------------------------------------------------------
+# 5. Same-CONTROLPUF-Sample Control Add/Drop Comparisons
+#    Verifies how adding specific controls shifts the EXACT same RCONTROL
+#    contrast on identical eligible CONTROLPUF IDs within each stratum & draw.
+# ------------------------------------------------------------------------------
+
+compare_control_shift <- function(design_list, stratum, fml_base, fml_aug, label) {
+  # Determine common eligible CONTROLPUF IDs in each completion m
+  vars_all <- unique(c("CAPRATE_R_num", "RCONTROL_num", "RC_POS",
+                       all.vars(fml_base), all.vars(fml_aug)))
+  common_ids <- lapply(design_list, function(des) {
+    d <- des$variables
+    sub_d <- d[as.character(d$NUMCAT_R) == stratum, , drop = FALSE]
+    keep <- rep(TRUE, nrow(sub_d))
+    for (v in vars_all) keep <- keep & !is.na(sub_d[[v]])
+    sub_d$CONTROLPUF[keep]
+  })
+
+  r_base <- fit_idea_stratum(design_list, stratum, fml_base, restrict_ids_list = common_ids, keep_fits = FALSE)
+  r_aug  <- fit_idea_stratum(design_list, stratum, fml_aug,  restrict_ids_list = common_ids, keep_fits = FALSE)
+
+  bind_rows(
+    r_base$pooled |> mutate(comparison = label, spec = "Base_Formula", .before = 1),
+    r_aug$pooled  |> mutate(comparison = label, spec = "Augmented_Formula", .before = 1)
+  )
+}
+
+control_shift_tbl <- bind_rows(lapply(STRATA_LEVELS, function(st) {
+  st_designs <- df.imputed.work.by_stratum[[st]]
+  bind_rows(
+    compare_control_shift(
+      st_designs, st,
+      CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units + yr_built_grp + any_subsidy,
+      CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units + yr_built_grp + any_subsidy + optax_tier,
+      "Add OPTAX_R (Property Tax Tier)"
+    ),
+    compare_control_shift(
+      st_designs, st,
+      CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units + yr_built_grp,
+      CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units + yr_built_grp + log_rent_mid + occ_rate,
+      "Add LOWRENT/HIRENT Midpoint & Occupancy (Mediators)"
+    ),
+    compare_control_shift(
+      st_designs, st,
+      CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units,
+      CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units + howmval_grp,
+      "Add HOWMVAL (Valuation Method)"
+    )
+  )
+}))
+
+cat("\n=== SAME-CONTROLPUF CONTROL ADD/DROP COMPARISONS ===\n")
+print(control_shift_tbl, n = Inf)
+
+# ------------------------------------------------------------------------------
+# 6. Residual, Collinearity & Valuation-Interaction Diagnostics (Imputation 1
+#    illustration + pooled moderation test in well-powered strata)
+# ------------------------------------------------------------------------------
+
+# Pooled moderation check in 5-24 Units and 50+ Units: does RC_POS slope differ
+# under income-capitalization valuation (HOWMVAL == 7)?
+inc_cap_mod_tbl <- bind_rows(lapply(c("5-24 Units", "50+ Units"), function(st) {
+  fml_int <- CAPRATE_R_num ~ RC_POS * is_inc_cap + RCONTROL_num + splines::ns(log_units, df = 2)
+  st_designs <- df.imputed.work.by_stratum[[st]]
+  r0 <- fit_idea_stratum(st_designs, st, fml_int, mod_term = "is_inc_cap", mod_val = 0, keep_fits = FALSE)
+  r1 <- fit_idea_stratum(st_designs, st, fml_int, mod_term = "is_inc_cap", mod_val = 1, keep_fits = FALSE)
+  bind_rows(
+    r0$pooled |> mutate(valuation_regime = "Non_IncomeCap", .before = 1),
+    r1$pooled |> mutate(valuation_regime = "IncomeCap_HOWMVAL7", .before = 1)
+  )
+}))
+cat("\n=== HOWMVAL == 7 MODERATION CHECK (5-24 AND 50+ UNITS) ===\n")
+print(inc_cap_mod_tbl, n = Inf)
+
+stop_mi_cluster()
+
+# Compact weighted residual & max-VIF diagnostic check across strata (Imputation 1)
+compute_max_vif <- function(fit) {
+  X <- stats::model.matrix(fit)
+  if (ncol(X) <= 2L) return(1.0)
+  X_no_int <- X[, colnames(X) != "(Intercept)", drop = FALSE]
+  R <- stats::cor(X_no_int)
+  if (any(!is.finite(R))) return(NA_real_)
+  tryCatch(max(diag(solve(R))), error = function(e) Inf)
+}
+
+diag_imp1 <- bind_rows(lapply(names(RETAINED_IDEAS), function(id) {
+  bind_rows(lapply(STRATA_LEVELS, function(st) {
+    fit <- retained_results[[id]][[st]]$trimmed$fits[[1L]]
+    if (is.null(fit)) return(tibble(idea = id, NUMCAT_R = st, max_vif = NA_real_, resid_sd = NA_real_))
+    res <- stats::residuals(fit, type = "response")
+    tibble(
+      idea = id,
+      NUMCAT_R = st,
+      max_vif = compute_max_vif(fit),
+      resid_sd = stats::sd(res, na.rm = TRUE),
+      resid_p99 = stats::quantile(abs(res), 0.99, na.rm = TRUE)
+    )
+  }))
+}))
+cat("\n=== COLLINEARITY (MAX VIF) & RESIDUAL SPREAD DIAGNOSTICS (TRIMMED, IMP 1) ===\n")
+print(diag_imp1, n = Inf)
 ```
 
 ```{r Rejected Multi-unit Models—Imputed}
+# ==============================================================================
+# Rejected Multi-unit Models—Imputed (Reproducible Modeled Rejections)
+# Runs cleanly after Chunk 1 ("5 Best Multi-unit Models—Imputed") without
+# overwriting `df.imputed`.
+# ==============================================================================
 
+library(survey)
+library(splines)
+
+if (!exists("df.imputed.work") || !exists("fit_idea_stratum") || !exists("start_mi_cluster")) {
+  stop("Please run the '5 Best Multi-unit Models—Imputed' chunk first so shared helpers and df.imputed.work exist.")
+}
+
+# Add auxiliary audited variables needed specifically to test rejected ideas
+# (PURPRICE_R, APPVAL_R, CAPEX_R, DEBT) onto a separate derived copy.
+augment_for_rejections <- function(svy_obj) {
+  d <- svy_obj$variables
+  pur_p <- clean_num_var(d$PURPRICE_R, skip_to_zero = FALSE)
+  app_v <- clean_num_var(d$APPVAL_R,   skip_to_zero = FALSE)
+  capex <- clean_num_var(d$CAPEX_R,    skip_to_zero = FALSE)
+  debt_c <- clean_code_chr(d$DEBT)
+  debt_bin <- case_when(
+    debt_c == "1" ~ "Has_Debt",
+    debt_c == "2" ~ "No_Debt",
+    TRUE          ~ NA_character_
+  )
+  svy_obj |>
+    mutate(
+      log_purprice = ifelse(!is.na(pur_p) & pur_p >= 0, log1p(pur_p), NA_real_),
+      log_appval   = ifelse(!is.na(app_v) & app_v >= 0, log1p(app_v), NA_real_),
+      log_capex    = ifelse(!is.na(capex) & capex >= 0, log1p(capex), NA_real_),
+      debt_bin     = factor(debt_bin, levels = c("No_Debt", "Has_Debt"))
+    )
+}
+
+eval_spline_one_imputation <- function(des, stratum, x1, x0, df_sp = 4) {
+  nc_chr <- as.character(des$variables$NUMCAT_R)
+  des_st <- if (length(nc_chr) > 0L && all(!is.na(nc_chr) & nc_chr == stratum)) {
+    des
+  } else {
+    subset(des, as.character(NUMCAT_R) == stratum)
+  }
+  fit <- tryCatch(
+    survey::svyglm(
+      CAPRATE_R_num ~ splines::ns(RCONTROL_num, df = df_sp) + log_units,
+      design = des_st, family = stats::gaussian()
+    ),
+    error = function(e) e
+  )
+  if (inherits(fit, "error")) {
+    return(list(Q = NA_real_, U = NA_real_, df = NA_real_, note = conditionMessage(fit)))
+  }
+  df_m <- as.numeric(survey::degf(des_st) - (fit$rank - 1))
+  # Evaluate prediction contrast at median log_units
+  d_st <- des_st$variables
+  u_med <- stats::median(d_st$log_units, na.rm = TRUE)
+  nd <- data.frame(RCONTROL_num = c(x0, x1), log_units = c(u_med, u_med))
+  mm <- tryCatch(stats::model.matrix(stats::delete.response(stats::terms(fit)), nd),
+                 error = function(e) e)
+  if (inherits(mm, "error")) {
+    return(list(Q = NA_real_, U = NA_real_, df = df_m, note = conditionMessage(mm)))
+  }
+  c_vec <- mm[2, ] - mm[1, ]
+  b <- coef(fit)
+  V <- vcov(fit)
+  ok_terms <- names(c_vec)[c_vec != 0]
+  if (any(is.na(b[ok_terms])) || !all(ok_terms %in% rownames(V))) {
+    return(list(Q = NA_real_, U = NA_real_, df = df_m, note = "Aliased spline basis term"))
+  }
+  list(
+    Q  = sum(c_vec[ok_terms] * b[ok_terms]),
+    U  = as.numeric(t(c_vec[ok_terms]) %*% V[ok_terms, ok_terms, drop = FALSE] %*% c_vec[ok_terms]),
+    df = df_m,
+    note = ""
+  )
+}
+
+fit_rej6_one_imputation <- function(des) {
+  fit_u <- survey::svyglm(
+    CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units + NUMCAT_R,
+    design = des,
+    family = stats::gaussian()
+  )
+  ev <- eval_rcontrol_contrast(fit_u, x1 = 12, x0 = 0)
+  list(
+    Q  = as.numeric(ev$Q),
+    U  = as.numeric(ev$U),
+    df = as.numeric(survey::degf(des) - (fit_u$rank - 1))
+  )
+}
+
+start_mi_cluster(c(
+  "is_code_val", "is_skip_label", "clean_num_var", "clean_code_chr",
+  "eval_rcontrol_contrast", "fit_one_imputation", "subset_stratum_design",
+  "augment_for_rejections", "eval_spline_one_imputation", "fit_rej6_one_imputation"
+))
+
+df.imputed.rej <- mi_lapply(df.imputed.work, augment_for_rejections)
+
+df.imputed.rej.by_stratum <- setNames(
+  lapply(STRATA_LEVELS, function(st) {
+    mi_lapply(df.imputed.rej, subset_stratum_design, stratum = st)
+  }),
+  STRATA_LEVELS
+)
+
+# ------------------------------------------------------------------------------
+# Rejected Model 1: Naive Unadjusted Linear RCONTROL Only (Omits Size & Hurdle)
+# Reason: Conflates RCONTROL count with property size (especially in 50+ Units)
+#         and forces linearity through zero.
+# ------------------------------------------------------------------------------
+rej1_tbl <- bind_rows(lapply(STRATA_LEVELS, function(st) {
+  res <- fit_idea_stratum(
+    df.imputed.rej.by_stratum[[st]], stratum = st,
+    formula_obj = CAPRATE_R_num ~ RCONTROL_num,
+    keep_fits = FALSE
+  )
+  res$pooled |> mutate(rejected_model = "R1_Naive_Linear_NoSize", .before = 1)
+}))
+
+# ------------------------------------------------------------------------------
+# Rejected Model 2: Kitchen-Sink Uncollapsed Multi-Factor Model
+# Reason: Exhausts finite SDR survey degf, causes rank deficiency/aliasing in
+#         2-4 Units and 25-49 Units, and creates severe multicollinearity.
+# ------------------------------------------------------------------------------
+rej2_fml <- CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units +
+  factor(YRNEWBLG_R) + factor(OWNENT) + factor(HOWACQ) + factor(HOWMVAL) +
+  factor(OPTAX_R) + factor(SAMPSTRATA) + factor(MNGMNT) + factor(DEBT)
+
+rej2_tbl <- bind_rows(lapply(STRATA_LEVELS, function(st) {
+  res <- fit_idea_stratum(
+    df.imputed.rej.by_stratum[[st]], stratum = st,
+    formula_obj = rej2_fml, keep_fits = FALSE
+  )
+  res$pooled |> mutate(rejected_model = "R2_Kitchen_Sink_Overparam", .before = 1)
+}))
+
+# ------------------------------------------------------------------------------
+# Rejected Model 3: High-Degree Nonlinear Spline on RCONTROL (df = 4)
+# Reason: Unstable/singular basis in 2-4 Units (~48 positive values clustered
+#         at 2-4) and sparse boundary knots across smaller strata.
+# ------------------------------------------------------------------------------
+eval_spline_contrast <- function(design_list, stratum, x1, x0, df_sp = 4) {
+  per_m <- mi_lapply(
+    design_list, eval_spline_one_imputation,
+    stratum = stratum, x1 = x1, x0 = x0, df_sp = df_sp
+  )
+  Q_v   <- vapply(per_m, `[[`, numeric(1), "Q")
+  U_v   <- vapply(per_m, `[[`, numeric(1), "U")
+  df_v  <- vapply(per_m, `[[`, numeric(1), "df")
+  notes <- vapply(per_m, `[[`, character(1), "note")
+
+  pool_scalar_br(Q_v, U_v, df_v, scale_factor = 100) |>
+    mutate(
+      rejected_model = "R3_RCONTROL_Spline_df4",
+      NUMCAT_R = stratum,
+      contrast = paste0("Spline RCONTROL ", x1, " vs ", x0),
+      diagnostic_note = ifelse(all(!nzchar(notes)), "OK", paste(unique(notes[nzchar(notes)]), collapse = "; ")),
+      .before = 1
+    )
+}
+
+rej3_tbl <- bind_rows(
+  eval_spline_contrast(df.imputed.rej.by_stratum[["2-4 Units"]],   "2-4 Units",   3,  0, df_sp = 4),
+  eval_spline_contrast(df.imputed.rej.by_stratum[["5-24 Units"]],  "5-24 Units",  12, 0, df_sp = 4),
+  eval_spline_contrast(df.imputed.rej.by_stratum[["25-49 Units"]], "25-49 Units", 35, 0, df_sp = 4),
+  eval_spline_contrast(df.imputed.rej.by_stratum[["50+ Units"]],   "50+ Units",   88, 0, df_sp = 4)
+)
+
+# ------------------------------------------------------------------------------
+# Rejected Model 4: Debt, CapEx & Price/Appraisal Selection Over-Control
+# Reason: PURPRICE_R (only HOWACQ == 3), APPVAL_R (mortgaged/appraised subset),
+#         and CAPEX_R (unimputed when Q17 skipped) trigger massive structural
+#         sample loss and selection/collider bias.
+# ------------------------------------------------------------------------------
+rej4_fml <- CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units +
+  debt_bin + log_capex + log_purprice + log_appval
+
+rej4_tbl <- bind_rows(lapply(STRATA_LEVELS, function(st) {
+  res <- fit_idea_stratum(
+    df.imputed.rej.by_stratum[[st]], stratum = st,
+    formula_obj = rej4_fml, keep_fits = FALSE
+  )
+  res$pooled |> mutate(rejected_model = "R4_Debt_CapEx_Price_Selection", .before = 1)
+}))
+
+# ------------------------------------------------------------------------------
+# Rejected Model 5: Unscreened Raw Factors With -8/-9/Skip Labels Retained
+# Reason: Treats -9 ("Not reported") and structural-skip strings as valid
+#         substantive factor categories, distorting adjusted comparisons.
+# ------------------------------------------------------------------------------
+rej5_fml <- CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units +
+  YRNEWBLG_R + OWNENT + OPTAX_R + HOWMVAL
+
+rej5_tbl <- bind_rows(lapply(STRATA_LEVELS, function(st) {
+  res <- fit_idea_stratum(
+    df.imputed.rej.by_stratum[[st]], stratum = st,
+    formula_obj = rej5_fml, keep_fits = FALSE
+  )
+  res$pooled |> mutate(rejected_model = "R5_Unscreened_Raw_Sentinels", .before = 1)
+}))
+
+# ------------------------------------------------------------------------------
+# Rejected Model 6: Unstratified Pooled Multi-Unit Regression (Diagnostic Only)
+# Reason: Violates mandatory NUMCAT_R stratification; 2-4 Unit weights (~2.71M)
+#         dominate the intercept while 50+ Unit RCONTROL counts dominate slope.
+# ------------------------------------------------------------------------------
+rej6_res <- mi_lapply(df.imputed.rej, fit_rej6_one_imputation)
+rej6_Q   <- vapply(rej6_res, `[[`, numeric(1), "Q")
+rej6_U   <- vapply(rej6_res, `[[`, numeric(1), "U")
+rej6_df  <- vapply(rej6_res, `[[`, numeric(1), "df")
+
+rej6_tbl <- pool_scalar_br(rej6_Q, rej6_U, rej6_df, scale_factor = 100) |>
+  mutate(
+    rejected_model = "R6_Unstratified_Pooled_MultiUnit",
+    NUMCAT_R = "ALL_POOLED (Invalid)",
+    contrast = "RCONTROL 12 vs 0 (pooled across strata)",
+    diagnostic_note = "Rejected: violates NUMCAT_R stratification & mixes extreme weight scales",
+    .before = 1
+  )
+
+stop_mi_cluster()
+
+# ------------------------------------------------------------------------------
+# Print Consolidated Rejected-Models Diagnostic Summary
+# ------------------------------------------------------------------------------
+rejected_models_summary <- bind_rows(rej1_tbl, rej2_tbl, rej3_tbl, rej4_tbl, rej5_tbl, rej6_tbl)
+cat("\n=== REJECTED MODELS DIAGNOSTIC SUMMARY (ALL 50 IMPUTATIONS) ===\n")
+print(rejected_models_summary, n = Inf)
 ```
 
 ```{r Citations, include = FALSE}
