@@ -1581,77 +1581,10 @@ df.imputed <- lapply(rhfs.imputed.all, \(x)
 
 library(survey)
 library(splines)
-library(parallel)
 
 # ------------------------------------------------------------------------------
-# 1. Shared Utilities: Parallel Cluster, Sentinel/Skip Auditing, Recoding,
-#    Pooling & Diagnostics
+# 1. Shared Utilities: Sentinel/Skip Auditing, Recoding, Pooling & Diagnostics
 # ------------------------------------------------------------------------------
-
-N_CORES <- parallel::detectCores(logical = TRUE)
-N_CORES <- if (is.na(N_CORES) || N_CORES <= 1L) 1L else min(3L, as.integer(N_CORES - 1L))
-
-if (exists(".mi_cluster_state", inherits = FALSE) && !is.null(.mi_cluster_state$cl)) {
-  try(parallel::stopCluster(.mi_cluster_state$cl), silent = TRUE)
-}
-.mi_cluster_state <- new.env(parent = emptyenv())
-.mi_cluster_state$cl <- NULL
-reg.finalizer(.mi_cluster_state, function(e) {
-  if (!is.null(e$cl)) try(parallel::stopCluster(e$cl), silent = TRUE)
-}, onexit = TRUE)
-
-stop_mi_cluster <- function() {
-  if (!is.null(.mi_cluster_state$cl)) {
-    try(parallel::stopCluster(.mi_cluster_state$cl), silent = TRUE)
-    .mi_cluster_state$cl <- NULL
-  }
-  invisible(NULL)
-}
-
-start_mi_cluster <- function(export_fns = character(0), envir = parent.frame()) {
-  stop_mi_cluster()
-  if (N_CORES <= 1L) return(invisible(NULL))
-  cl <- parallel::makeCluster(N_CORES)
-  parallel::clusterEvalQ(cl, {
-    suppressPackageStartupMessages({
-      library(survey)
-      library(splines)
-      library(dplyr)
-      library(srvyr)
-    })
-  })
-  # Forward survey.* and contrasts options so worker fits match master exactly
-  fwd_opts <- options()[grep("^(survey\\.|contrasts$)", names(options()))]
-  if (length(fwd_opts) > 0L) {
-    parallel::clusterCall(cl, base::options, fwd_opts)
-  }
-  if (length(export_fns) > 0L) {
-    clean_env <- new.env(parent = emptyenv())
-    for (nm in export_fns) {
-      fn <- get(nm, envir = envir)
-      if (is.function(fn)) environment(fn) <- .GlobalEnv
-      assign(nm, fn, envir = clean_env)
-    }
-    parallel::clusterExport(cl, varlist = export_fns, envir = clean_env)
-  }
-  .mi_cluster_state$cl <- cl
-  invisible(cl)
-}
-
-mi_lapply <- function(X, FUN, ...) {
-  cl <- .mi_cluster_state$cl
-  if (!is.null(cl) && length(X) > 1L) {
-    fn <- match.fun(FUN)
-    environment(fn) <- .GlobalEnv
-    parallel::parLapply(cl, X, fn, ...)
-  } else {
-    lapply(X, FUN, ...)
-  }
-}
-
-subset_stratum_design <- function(des, stratum) {
-  subset(des, as.character(NUMCAT_R) == stratum)
-}
 
 STRATA_LEVELS <- c("2-4 Units", "5-24 Units", "25-49 Units", "50+ Units")
 
@@ -1692,39 +1625,27 @@ is_skip_label <- function(x) {
   !is.na(ch) & !grepl("^[+-]?[0-9]+(\\.[0-9]+)?$", ch)
 }
 
-audit_sentinels_one_imputation <- function(des, vars, strata) {
-  d <- des$variables
-  nc <- as.character(d$NUMCAT_R)
-  res <- vector("list", length(strata))
-  for (si in seq_along(strata)) {
-    sub_d <- d[nc == strata[si], , drop = FALSE]
-    mat <- matrix(0L, nrow = length(vars), ncol = 4L)
-    for (vi in seq_along(vars)) {
-      v <- vars[vi]
-      x <- sub_d[[v]]
-      mat[vi, 1L] <- sum(is_code_val(x, -8))
-      mat[vi, 2L] <- sum(is_code_val(x, -9))
-      mat[vi, 3L] <- if (v %in% c("NUMCAT_R", "OUTCOME")) 0L else sum(is_skip_label(x))
-      mat[vi, 4L] <- sum(is.na(x))
-    }
-    res[[si]] <- mat
-  }
-  res
-}
-
 # Audit a vector of variables across all m completions inside df.imputed
 audit_sentinels_mi <- function(design_list, vars, strata = STRATA_LEVELS) {
-  per_m <- mi_lapply(design_list, audit_sentinels_one_imputation, vars = vars, strata = strata)
   out <- list()
-  for (si in seq_along(strata)) {
-    for (vi in seq_along(vars)) {
-      n8  <- vapply(per_m, function(x) x[[si]][vi, 1L], integer(1))
-      n9  <- vapply(per_m, function(x) x[[si]][vi, 2L], integer(1))
-      nsk <- vapply(per_m, function(x) x[[si]][vi, 3L], integer(1))
-      nna <- vapply(per_m, function(x) x[[si]][vi, 4L], integer(1))
+  for (st in strata) {
+    for (v in vars) {
+      n8 <- integer(length(design_list))
+      n9 <- integer(length(design_list))
+      nsk <- integer(length(design_list))
+      nna <- integer(length(design_list))
+      for (m in seq_along(design_list)) {
+        d <- design_list[[m]]$variables
+        sub_d <- d[as.character(d$NUMCAT_R) == st, , drop = FALSE]
+        x <- sub_d[[v]]
+        n8[m]  <- sum(is_code_val(x, -8))
+        n9[m]  <- sum(is_code_val(x, -9))
+        nsk[m] <- if (v %in% c("NUMCAT_R", "OUTCOME")) 0L else sum(is_skip_label(x))
+        nna[m] <- sum(is.na(x))
+      }
       out[[length(out) + 1L]] <- tibble(
-        NUMCAT_R = strata[si],
-        variable = vars[vi],
+        NUMCAT_R = st,
+        variable = v,
         n_minus8_min = min(n8), n_minus8_max = max(n8),
         n_minus9_min = min(n9), n_minus9_max = max(n9),
         n_skip_lbl_min = min(nsk), n_skip_lbl_max = max(nsk),
@@ -1856,10 +1777,10 @@ derive_analysis_design <- function(svy_obj) {
   # Valuation method (HOWMVAL: 7 = Income capitalization -> mechanical cap-rate link)
   hmv_code <- suppressWarnings(as.numeric(clean_code_chr(d$HOWMVAL)))
   howmval_grp <- case_when(
-    is.na(hmv_code)          ~ NA_character_,
-    hmv_code == 7            ~ "Income_Cap",
+    is.na(hmv_code)     ~ NA_character_,
+    hmv_code == 7       ~ "Income_Cap",
     hmv_code %in% c(1, 2, 4) ~ "Appraisal_Broker_Sale",
-    TRUE                     ~ "Tax_Owner_Other"
+    TRUE                ~ "Tax_Owner_Other"
   )
   is_inc_cap <- ifelse(is.na(hmv_code), NA_real_, as.numeric(hmv_code == 7))
 
@@ -2071,96 +1992,46 @@ check_numunits_overlap <- function(design_list, stratum, contrast_spec,
   )
 }
 
-# Worker function for one imputation inside fit_idea_stratum
-fit_one_imputation <- function(item, stratum, formula_obj, vars_needed,
-                               exclude_controlpuf, contrasts_list,
-                               mod_term = NULL, mod_val = 0,
-                               keep_fits = TRUE) {
-  des <- item$des
-  restrict_ids <- item$restrict_ids
-  n_c <- length(contrasts_list)
+# Each replicate-weighted fit retains a survey design. Within one batch, share
+# matching weight arrays and data columns with the first successful fit.
+# Keep each fit's own survey design, row names, and other metadata.
+share_matching_survey_data <- function(fit, reference) {
+  design <- fit[["survey.design"]]
+  if (!is.list(design) || !is.list(reference)) return(fit)
 
-  nc_chr <- as.character(des$variables$NUMCAT_R)
-  des_st <- if (length(nc_chr) > 0L && all(!is.na(nc_chr) & nc_chr == stratum)) {
-    des
-  } else {
-    subset(des, as.character(NUMCAT_R) == stratum)
-  }
-  d_st <- des_st$variables
-  n_stratum_raw <- as.integer(nrow(d_st))
-
-  keep <- rep(TRUE, n_stratum_raw)
-  for (v in vars_needed) {
-    if (v %in% names(d_st)) keep <- keep & !is.na(d_st[[v]])
-  }
-  if (length(exclude_controlpuf) > 0L) {
-    keep <- keep & !(as.character(d_st$CONTROLPUF) %in% as.character(exclude_controlpuf))
-  }
-  if (!is.null(restrict_ids)) {
-    keep <- keep & (as.character(d_st$CONTROLPUF) %in% as.character(restrict_ids))
-  }
-
-  n_used <- as.integer(sum(keep))
-  elig_ids <- d_st$CONTROLPUF[keep]
-
-  Q_row <- rep(NA_real_, n_c)
-  U_row <- rep(NA_real_, n_c)
-  c_row <- rep(NA_character_, n_c)
-
-  if (n_used < 15L) {
-    return(list(
-      n_stratum_raw = n_stratum_raw, n_used = n_used, eligible_ids = elig_ids,
-      fit = NULL, df_design = 0, df_com = 0, r2_w = 0, max_hat = 0,
-      Q = Q_row, U = U_row, c_reasons = c_row,
-      fail_reason = "Insufficient complete cases (<15)"
-    ))
-  }
-
-  des_est <- if (all(keep)) des_st else subset(des_st, keep)
-  fit <- tryCatch(
-    survey::svyglm(formula_obj, design = des_est, family = stats::gaussian()),
-    error = function(e) e
+  same_value <- \(x, y) identical(
+    x, y, num.eq = FALSE, single.NA = FALSE, attrib.as.set = FALSE,
+    ignore.bytecode = FALSE, ignore.srcref = FALSE
   )
-  if (inherits(fit, "error")) {
-    return(list(
-      n_stratum_raw = n_stratum_raw, n_used = n_used, eligible_ids = elig_ids,
-      fit = NULL, df_design = 0, df_com = 0, r2_w = 0, max_hat = 0,
-      Q = Q_row, U = U_row, c_reasons = c_row,
-      fail_reason = conditionMessage(fit)
-    ))
-  }
 
-  deg_des <- as.numeric(survey::degf(des_est))
-  p_rank  <- fit$rank
-  df_com  <- as.numeric(deg_des - (p_rank - 1))
-
-  # Weighted R^2 and max leverage (hat values) for residual/influence diagnostics
-  w_est <- stats::weights(des_est, type = "sampling")
-  y_est <- fit$y
-  yhat  <- stats::fitted(fit)
-  ybar  <- stats::weighted.mean(y_est, w_est)
-  sst   <- sum(w_est * (y_est - ybar)^2)
-  ssr   <- sum(w_est * (y_est - yhat)^2)
-  r2_w    <- if (sst > 0) as.numeric(1 - ssr / sst) else NA_real_
-  max_hat <- as.numeric(max(stats::hatvalues(fit), na.rm = TRUE))
-
-  for (ci in seq_len(n_c)) {
-    cs <- contrasts_list[[ci]]
-    ev <- eval_rcontrol_contrast(fit, cs$x1, cs$x0, mod_term = mod_term, mod_val = mod_val)
-    if (ev$estimable) {
-      Q_row[ci] <- ev$Q
-      U_row[ci] <- ev$U
-    } else {
-      c_row[ci] <- ev$reason
+  shared <- design
+  for (field in c("pweights", "repweights")) {
+    ref_value <- reference[[field]]
+    if (!is.null(ref_value) && same_value(design[[field]], ref_value)) {
+      shared[[field]] <- ref_value
     }
   }
 
-  list(
-    n_stratum_raw = n_stratum_raw, n_used = n_used, eligible_ids = elig_ids,
-    fit = if (keep_fits) fit else NULL,
-    df_design = deg_des, df_com = df_com, r2_w = r2_w, max_hat = max_hat,
-    Q = Q_row, U = U_row, c_reasons = c_row, fail_reason = ""
-  )
+  variables <- design[["variables"]]
+  ref_variables <- reference[["variables"]]
+  if (is.data.frame(variables) && is.data.frame(ref_variables) &&
+      identical(names(variables), names(ref_variables))) {
+    columns <- unclass(variables)
+    ref_columns <- unclass(ref_variables)
+    for (j in seq_along(columns)) {
+      ref_column <- ref_columns[[j]]
+      if (is.atomic(ref_column) && !is.null(ref_column) &&
+          same_value(columns[[j]], ref_column)) {
+        columns[[j]] <- ref_column
+      }
+    }
+    attributes(columns) <- attributes(variables)
+    shared[["variables"]] <- columns
+  }
+
+  candidate <- fit
+  candidate[["survey.design"]] <- shared
+  if (same_value(fit, candidate)) candidate else fit
 }
 
 # Fit one stratum-specific formula across all 50 completions, returning
@@ -2169,42 +2040,95 @@ fit_idea_stratum <- function(design_list, stratum, formula_obj,
                              contrasts_list = STRATUM_CONTRASTS[[stratum]],
                              exclude_controlpuf = character(0),
                              restrict_ids_list = NULL,
-                             mod_term = NULL, mod_val = 0,
-                             keep_fits = TRUE) {
+                             mod_term = NULL, mod_val = 0) {
   m_total <- length(design_list)
   vars_needed <- unique(c("CAPRATE_R_num", "RCONTROL_num", "RC_POS", all.vars(formula_obj)))
+
+  n_stratum_raw <- integer(m_total)
+  n_used        <- integer(m_total)
+  df_design_v   <- numeric(m_total)
+  df_com_v      <- numeric(m_total)
+  max_hat_v     <- numeric(m_total)
+  r2_w_v        <- numeric(m_total)
+  eligible_ids  <- vector("list", m_total)
+  fit_list      <- vector("list", m_total)
+  fail_reasons  <- character(m_total)
+  reference_design <- NULL
+
+  # Store contrast Q and U per contrast x completion
   n_c <- length(contrasts_list)
+  Q_mat <- matrix(NA_real_, nrow = m_total, ncol = n_c)
+  U_mat <- matrix(NA_real_, nrow = m_total, ncol = n_c)
+  c_reasons <- matrix(NA_character_, nrow = m_total, ncol = n_c)
 
-  fml_clean <- formula_obj
-  environment(fml_clean) <- .GlobalEnv
+  for (m in seq_len(m_total)) {
+    des_st <- subset(design_list[[m]], as.character(NUMCAT_R) == stratum)
+    d_st   <- des_st$variables
+    n_stratum_raw[m] <- nrow(d_st)
 
-  items <- lapply(seq_len(m_total), function(m) {
-    list(
-      des = design_list[[m]],
-      restrict_ids = if (is.null(restrict_ids_list)) NULL else restrict_ids_list[[m]]
+    keep <- rep(TRUE, nrow(d_st))
+    for (v in vars_needed) {
+      if (v %in% names(d_st)) keep <- keep & !is.na(d_st[[v]])
+    }
+    if (length(exclude_controlpuf) > 0L) {
+      keep <- keep & !(as.character(d_st$CONTROLPUF) %in% as.character(exclude_controlpuf))
+    }
+    if (!is.null(restrict_ids_list)) {
+      keep <- keep & (as.character(d_st$CONTROLPUF) %in% as.character(restrict_ids_list[[m]]))
+    }
+
+    n_used[m] <- sum(keep)
+    eligible_ids[[m]] <- d_st$CONTROLPUF[keep]
+
+    if (n_used[m] < 15L) {
+      fail_reasons[m] <- "Insufficient complete cases (<15)"
+      next
+    }
+
+    des_est <- subset(des_st, keep)
+    fit <- tryCatch(
+      survey::svyglm(formula_obj, design = des_est, family = stats::gaussian()),
+      error = function(e) e
     )
-  })
+    if (inherits(fit, "error")) {
+      fail_reasons[m] <- conditionMessage(fit)
+      next
+    }
 
-  per_m <- mi_lapply(
-    items, fit_one_imputation,
-    stratum = stratum, formula_obj = fml_clean, vars_needed = vars_needed,
-    exclude_controlpuf = exclude_controlpuf, contrasts_list = contrasts_list,
-    mod_term = mod_term, mod_val = mod_val, keep_fits = keep_fits
-  )
+    deg_des <- survey::degf(des_est)
+    p_rank  <- fit$rank
+    df_design_v[m] <- deg_des
+    df_com_v[m]    <- deg_des - (p_rank - 1)
 
-  n_stratum_raw <- vapply(per_m, `[[`, integer(1), "n_stratum_raw")
-  n_used        <- vapply(per_m, `[[`, integer(1), "n_used")
-  df_design_v   <- vapply(per_m, `[[`, numeric(1), "df_design")
-  df_com_v      <- vapply(per_m, `[[`, numeric(1), "df_com")
-  max_hat_v     <- vapply(per_m, `[[`, numeric(1), "max_hat")
-  r2_w_v        <- vapply(per_m, `[[`, numeric(1), "r2_w")
-  eligible_ids  <- lapply(per_m, `[[`, "eligible_ids")
-  fit_list      <- lapply(per_m, `[[`, "fit")
-  fail_reasons  <- vapply(per_m, `[[`, character(1), "fail_reason")
+    # Weighted R^2 and max leverage (hat values) for residual/influence diagnostics
+    w_est <- stats::weights(des_est, type = "sampling")
+    y_est <- fit$y
+    yhat  <- stats::fitted(fit)
+    ybar  <- stats::weighted.mean(y_est, w_est)
+    sst   <- sum(w_est * (y_est - ybar)^2)
+    ssr   <- sum(w_est * (y_est - yhat)^2)
+    r2_w_v[m]    <- if (sst > 0) 1 - ssr / sst else NA_real_
+    max_hat_v[m] <- max(stats::hatvalues(fit), na.rm = TRUE)
 
-  Q_mat     <- do.call(rbind, lapply(per_m, `[[`, "Q"))
-  U_mat     <- do.call(rbind, lapply(per_m, `[[`, "U"))
-  c_reasons <- do.call(rbind, lapply(per_m, `[[`, "c_reasons"))
+    for (ci in seq_len(n_c)) {
+      cs <- contrasts_list[[ci]]
+      ev <- eval_rcontrol_contrast(fit, cs$x1, cs$x0, mod_term = mod_term, mod_val = mod_val)
+      if (ev$estimable) {
+        Q_mat[m, ci] <- ev$Q
+        U_mat[m, ci] <- ev$U
+      } else {
+        c_reasons[m, ci] <- ev$reason
+      }
+    }
+
+    fit_design <- fit[["survey.design"]]
+    if (is.null(reference_design)) {
+      reference_design <- fit_design
+    } else {
+      fit <- share_matching_survey_data(fit, reference_design)
+    }
+    fit_list[[m]] <- fit
+  }
 
   pooled_rows <- lapply(seq_len(n_c), function(ci) {
     cs <- contrasts_list[[ci]]
@@ -2277,20 +2201,7 @@ identify_consistent_outliers <- function(fit_list, design_list, stratum,
 # 2. Construct Derived Survey Designs & Run Global Sentinel/Skip Audit
 # ------------------------------------------------------------------------------
 
-start_mi_cluster(c(
-  "is_code_val", "is_skip_label", "clean_num_var", "clean_code_chr",
-  "derive_analysis_design", "audit_sentinels_one_imputation",
-  "eval_rcontrol_contrast", "fit_one_imputation", "subset_stratum_design"
-))
-
-df.imputed.work <- mi_lapply(df.imputed, derive_analysis_design)
-
-df.imputed.work.by_stratum <- setNames(
-  lapply(STRATA_LEVELS, function(st) {
-    mi_lapply(df.imputed.work, subset_stratum_design, stratum = st)
-  }),
-  STRATA_LEVELS
-)
+df.imputed.work <- lapply(df.imputed, derive_analysis_design)
 
 audit_vars <- c(
   "CAPRATE_R", "RCONTROL", "NUMUNITS_R", "YRNEWBLG_R", "COMMSPACE", "NUMBLD_R",
@@ -2378,10 +2289,9 @@ for (idea_id in names(RETAINED_IDEAS)) {
 
   for (st in STRATA_LEVELS) {
     fml <- spec$formulas[[st]]
-    st_designs <- df.imputed.work.by_stratum[[st]]
 
     # (a) Full eligible sample fit
-    res_full <- fit_idea_stratum(st_designs, stratum = st, formula_obj = fml)
+    res_full <- fit_idea_stratum(df.imputed.work, stratum = st, formula_obj = fml)
 
     # (b) Identify model-specific consistent outliers/high-leverage CONTROLPUFs
     out_ids <- identify_consistent_outliers(
@@ -2396,19 +2306,7 @@ for (idea_id in names(RETAINED_IDEAS)) {
     # (c) Refit with identical CONTROLPUF exclusion mask across all 50 completions
     if (length(out_ids) > 0L) {
       res_trim <- fit_idea_stratum(
-        st_designs,
-        stratum = st,
-        formula_obj = fml,
-        exclude_controlpuf = out_ids
-      )
-    } else {
-      res_trim <- res_full
-    }
-    
-    # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # 
-    if (length(out_ids) > 0L) {
-      res_trim <- fit_idea_stratum(
-        st_designs,
+        df.imputed.work,
         stratum = st,
         formula_obj = fml,
         exclude_controlpuf = out_ids
@@ -2417,17 +2315,6 @@ for (idea_id in names(RETAINED_IDEAS)) {
       res_trim <- res_full
     }
 
-    res_full$fits <- NULL
-    res_trim$fits <- res_trim$fits[1L]
-    gc(FALSE)
-
-    retained_results[[idea_id]][[st]] <- list(
-      full = res_full,
-      trimmed = res_trim,
-      excluded_outliers = out_ids
-    )
-    # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # 
-    
     retained_results[[idea_id]][[st]] <- list(
       full = res_full,
       trimmed = res_trim,
@@ -2480,8 +2367,8 @@ compare_control_shift <- function(design_list, stratum, fml_base, fml_aug, label
     sub_d$CONTROLPUF[keep]
   })
 
-  r_base <- fit_idea_stratum(design_list, stratum, fml_base, restrict_ids_list = common_ids, keep_fits = FALSE)
-  r_aug  <- fit_idea_stratum(design_list, stratum, fml_aug,  restrict_ids_list = common_ids, keep_fits = FALSE)
+  r_base <- fit_idea_stratum(design_list, stratum, fml_base, restrict_ids_list = common_ids)
+  r_aug  <- fit_idea_stratum(design_list, stratum, fml_aug,  restrict_ids_list = common_ids)
 
   bind_rows(
     r_base$pooled |> mutate(comparison = label, spec = "Base_Formula", .before = 1),
@@ -2490,22 +2377,21 @@ compare_control_shift <- function(design_list, stratum, fml_base, fml_aug, label
 }
 
 control_shift_tbl <- bind_rows(lapply(STRATA_LEVELS, function(st) {
-  st_designs <- df.imputed.work.by_stratum[[st]]
   bind_rows(
     compare_control_shift(
-      st_designs, st,
+      df.imputed.work, st,
       CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units + yr_built_grp + any_subsidy,
       CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units + yr_built_grp + any_subsidy + optax_tier,
       "Add OPTAX_R (Property Tax Tier)"
     ),
     compare_control_shift(
-      st_designs, st,
+      df.imputed.work, st,
       CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units + yr_built_grp,
       CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units + yr_built_grp + log_rent_mid + occ_rate,
       "Add LOWRENT/HIRENT Midpoint & Occupancy (Mediators)"
     ),
     compare_control_shift(
-      st_designs, st,
+      df.imputed.work, st,
       CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units,
       CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units + howmval_grp,
       "Add HOWMVAL (Valuation Method)"
@@ -2525,9 +2411,8 @@ print(control_shift_tbl, n = Inf)
 # under income-capitalization valuation (HOWMVAL == 7)?
 inc_cap_mod_tbl <- bind_rows(lapply(c("5-24 Units", "50+ Units"), function(st) {
   fml_int <- CAPRATE_R_num ~ RC_POS * is_inc_cap + RCONTROL_num + splines::ns(log_units, df = 2)
-  st_designs <- df.imputed.work.by_stratum[[st]]
-  r0 <- fit_idea_stratum(st_designs, st, fml_int, mod_term = "is_inc_cap", mod_val = 0, keep_fits = FALSE)
-  r1 <- fit_idea_stratum(st_designs, st, fml_int, mod_term = "is_inc_cap", mod_val = 1, keep_fits = FALSE)
+  r0 <- fit_idea_stratum(df.imputed.work, st, fml_int, mod_term = "is_inc_cap", mod_val = 0)
+  r1 <- fit_idea_stratum(df.imputed.work, st, fml_int, mod_term = "is_inc_cap", mod_val = 1)
   bind_rows(
     r0$pooled |> mutate(valuation_regime = "Non_IncomeCap", .before = 1),
     r1$pooled |> mutate(valuation_regime = "IncomeCap_HOWMVAL7", .before = 1)
@@ -2535,8 +2420,6 @@ inc_cap_mod_tbl <- bind_rows(lapply(c("5-24 Units", "50+ Units"), function(st) {
 }))
 cat("\n=== HOWMVAL == 7 MODERATION CHECK (5-24 AND 50+ UNITS) ===\n")
 print(inc_cap_mod_tbl, n = Inf)
-
-stop_mi_cluster()
 
 # Compact weighted residual & max-VIF diagnostic check across strata (Imputation 1)
 compute_max_vif <- function(fit) {
@@ -2564,6 +2447,22 @@ diag_imp1 <- bind_rows(lapply(names(RETAINED_IDEAS), function(id) {
 }))
 cat("\n=== COLLINEARITY (MAX VIF) & RESIDUAL SPREAD DIAGNOSTICS (TRIMMED, IMP 1) ===\n")
 print(diag_imp1, n = Inf)
+
+
+saveRDS(
+  list(
+    best_models_table   = best_models_table,
+    best_overlap_table  = best_overlap_table,
+    best_outlier_table  = best_outlier_table,
+    control_shift_tbl   = control_shift_tbl,
+    inc_cap_mod_tbl     = inc_cap_mod_tbl,
+    diag_imp1           = diag_imp1,
+    sentinel_audit_tbl  = sentinel_audit_tbl
+  ),
+  file = "retained-model-results.rds"
+)
+
+saveRDS(retained_results, "retained_results.rds")
 ```
 
 ```{r Rejected Multi-unit Models—Imputed}
