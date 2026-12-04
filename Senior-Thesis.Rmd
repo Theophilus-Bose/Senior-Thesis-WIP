@@ -2500,13 +2500,126 @@ augment_for_rejections <- function(svy_obj) {
 
 df.imputed.rej <- lapply(df.imputed.work, augment_for_rejections)
 
+# Fit one rejected specification across the imputations. Use the same
+# estimator, diagnostics, and pooled contrasts as fit_idea_stratum() from the
+# preceding chunk. Release each raw fit after extracting what this chunk uses.
+fit_rejected_stratum <- function(design_list, stratum, formula_obj,
+                                  contrasts_list = STRATUM_CONTRASTS[[stratum]]) {
+  m_total <- length(design_list)
+  vars_needed <- unique(c("CAPRATE_R_num", "RCONTROL_num", "RC_POS", all.vars(formula_obj)))
+
+  n_stratum_raw <- integer(m_total)
+  n_used        <- integer(m_total)
+  df_com_v      <- numeric(m_total)
+  max_hat_v     <- numeric(m_total)
+  r2_w_v        <- numeric(m_total)
+  eligible_ids  <- vector("list", m_total)
+  fail_reasons  <- character(m_total)
+
+  # Store contrast Q and U per contrast x completion
+  n_c <- length(contrasts_list)
+  Q_mat <- matrix(NA_real_, nrow = m_total, ncol = n_c)
+  U_mat <- matrix(NA_real_, nrow = m_total, ncol = n_c)
+  c_reasons <- matrix(NA_character_, nrow = m_total, ncol = n_c)
+
+  for (m in seq_len(m_total)) {
+    des_st <- subset(design_list[[m]], as.character(NUMCAT_R) == stratum)
+    d_st   <- des_st$variables
+    n_stratum_raw[m] <- nrow(d_st)
+
+    keep <- rep(TRUE, nrow(d_st))
+    for (v in vars_needed) {
+      if (v %in% names(d_st)) keep <- keep & !is.na(d_st[[v]])
+    }
+
+    n_used[m] <- sum(keep)
+    eligible_ids[[m]] <- d_st$CONTROLPUF[keep]
+
+    if (n_used[m] < 15L) {
+      fail_reasons[m] <- "Insufficient complete cases (<15)"
+      next
+    }
+
+    des_est <- subset(des_st, keep)
+    fit <- tryCatch(
+      survey::svyglm(formula_obj, design = des_est, family = stats::gaussian()),
+      error = function(e) e
+    )
+    if (inherits(fit, "error")) {
+      fail_reasons[m] <- conditionMessage(fit)
+      next
+    }
+
+    deg_des <- survey::degf(des_est)
+    p_rank  <- fit$rank
+    df_com_v[m]    <- deg_des - (p_rank - 1)
+
+    # Weighted R^2 and max leverage (hat values) for residual/influence diagnostics
+    w_est <- stats::weights(des_est, type = "sampling")
+    y_est <- fit$y
+    yhat  <- stats::fitted(fit)
+    ybar  <- stats::weighted.mean(y_est, w_est)
+    sst   <- sum(w_est * (y_est - ybar)^2)
+    ssr   <- sum(w_est * (y_est - yhat)^2)
+    r2_w_v[m]    <- if (sst > 0) 1 - ssr / sst else NA_real_
+    max_hat_v[m] <- max(stats::hatvalues(fit), na.rm = TRUE)
+
+    for (ci in seq_len(n_c)) {
+      cs <- contrasts_list[[ci]]
+      ev <- eval_rcontrol_contrast(fit, cs$x1, cs$x0)
+      if (ev$estimable) {
+        Q_mat[m, ci] <- ev$Q
+        U_mat[m, ci] <- ev$U
+      } else {
+        c_reasons[m, ci] <- ev$reason
+      }
+    }
+
+    # The pooled summary needs no fitted model after these calculations.
+    fit <- NULL
+  }
+
+  pooled_rows <- lapply(seq_len(n_c), \(ci) {
+    cs <- contrasts_list[[ci]]
+    pr <- pool_scalar_br(Q_mat[, ci], U_mat[, ci], df_com_v, scale_factor = 100)
+    diag_msg <- unique(na.omit(c(fail_reasons[nzchar(fail_reasons)], c_reasons[, ci])))
+    if (any(df_com_v <= 0, na.rm = TRUE)) {
+      diag_msg <- unique(c(diag_msg, "Non-positive survey residual df in >=1 completion"))
+    }
+    pr |>
+      mutate(
+        NUMCAT_R = stratum,
+        contrast = cs$label,
+        n_raw = median(n_stratum_raw),
+        n_used_min = min(n_used),
+        n_used_med = median(n_used),
+        n_excluded_max = max(n_stratum_raw - n_used),
+        r2_w_med = median(r2_w_v, na.rm = TRUE),
+        max_hat_med = median(max_hat_v, na.rm = TRUE),
+        diagnostic_note = ifelse(length(diag_msg) == 0L, "OK", paste(diag_msg, collapse = "; ")),
+        .before = 1
+      )
+  })
+
+  overlap_rows <- lapply(contrasts_list, \(cs) {
+    check_numunits_overlap(design_list, stratum, cs, eligible_ids_list = eligible_ids)
+  })
+
+  list(
+    pooled       = bind_rows(pooled_rows),
+    overlap      = bind_rows(overlap_rows),
+    eligible_ids = eligible_ids,
+    df_com       = df_com_v
+  )
+}
+
 # ------------------------------------------------------------------------------
 # Rejected Model 1: Naive Unadjusted Linear RCONTROL Only (Omits Size & Hurdle)
 # Reason: Conflates RCONTROL count with property size (especially in 50+ Units)
 #         and forces linearity through zero.
 # ------------------------------------------------------------------------------
 rej1_tbl <- bind_rows(lapply(STRATA_LEVELS, function(st) {
-  res <- fit_idea_stratum(
+  res <- fit_rejected_stratum(
     df.imputed.rej, stratum = st,
     formula_obj = CAPRATE_R_num ~ RCONTROL_num
   )
@@ -2523,7 +2636,7 @@ rej2_fml <- CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units +
   factor(OPTAX_R) + factor(SAMPSTRATA) + factor(MNGMNT) + factor(DEBT)
 
 rej2_tbl <- bind_rows(lapply(STRATA_LEVELS, function(st) {
-  res <- fit_idea_stratum(df.imputed.rej, stratum = st, formula_obj = rej2_fml)
+  res <- fit_rejected_stratum(df.imputed.rej, stratum = st, formula_obj = rej2_fml)
   res$pooled |> mutate(rejected_model = "R2_Kitchen_Sink_Overparam", .before = 1)
 }))
 
@@ -2602,7 +2715,7 @@ rej4_fml <- CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units +
   debt_bin + log_capex + log_purprice + log_appval
 
 rej4_tbl <- bind_rows(lapply(STRATA_LEVELS, function(st) {
-  res <- fit_idea_stratum(df.imputed.rej, stratum = st, formula_obj = rej4_fml)
+  res <- fit_rejected_stratum(df.imputed.rej, stratum = st, formula_obj = rej4_fml)
   res$pooled |> mutate(rejected_model = "R4_Debt_CapEx_Price_Selection", .before = 1)
 }))
 
@@ -2615,7 +2728,7 @@ rej5_fml <- CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units +
   YRNEWBLG_R + OWNENT + OPTAX_R + HOWMVAL
 
 rej5_tbl <- bind_rows(lapply(STRATA_LEVELS, function(st) {
-  res <- fit_idea_stratum(df.imputed.rej, stratum = st, formula_obj = rej5_fml)
+  res <- fit_rejected_stratum(df.imputed.rej, stratum = st, formula_obj = rej5_fml)
   res$pooled |> mutate(rejected_model = "R5_Unscreened_Raw_Sentinels", .before = 1)
 }))
 
