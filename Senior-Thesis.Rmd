@@ -2472,7 +2472,7 @@ qs_save(retained_results, "5 Best Multi-unit Models-Imputed thorough results.qs2
 # overwriting `df.imputed`.
 # ==============================================================================
 
-if (!exists("df.imputed.work") || !exists("fit_idea_stratum") || !exists("start_mi_cluster")) {
+if (!exists("df.imputed.work") || !exists("fit_idea_stratum")) {
   stop("Please run the '5 Best Multi-unit Models—Imputed' chunk first so shared helpers and df.imputed.work exist.")
 }
 
@@ -2498,76 +2498,7 @@ augment_for_rejections <- function(svy_obj) {
     )
 }
 
-eval_spline_one_imputation <- function(des, stratum, x1, x0, df_sp = 4) {
-  nc_chr <- as.character(des$variables$NUMCAT_R)
-  des_st <- if (length(nc_chr) > 0L && all(!is.na(nc_chr) & nc_chr == stratum)) {
-    des
-  } else {
-    subset(des, as.character(NUMCAT_R) == stratum)
-  }
-  fit <- tryCatch(
-    survey::svyglm(
-      CAPRATE_R_num ~ splines::ns(RCONTROL_num, df = df_sp) + log_units,
-      design = des_st, family = stats::gaussian()
-    ),
-    error = function(e) e
-  )
-  if (inherits(fit, "error")) {
-    return(list(Q = NA_real_, U = NA_real_, df = NA_real_, note = conditionMessage(fit)))
-  }
-  df_m <- as.numeric(survey::degf(des_st) - (fit$rank - 1))
-  # Evaluate prediction contrast at median log_units
-  d_st <- des_st$variables
-  u_med <- stats::median(d_st$log_units, na.rm = TRUE)
-  nd <- data.frame(RCONTROL_num = c(x0, x1), log_units = c(u_med, u_med))
-  mm <- tryCatch(stats::model.matrix(stats::delete.response(stats::terms(fit)), nd),
-                 error = function(e) e)
-  if (inherits(mm, "error")) {
-    return(list(Q = NA_real_, U = NA_real_, df = df_m, note = conditionMessage(mm)))
-  }
-  c_vec <- mm[2, ] - mm[1, ]
-  b <- coef(fit)
-  V <- vcov(fit)
-  ok_terms <- names(c_vec)[c_vec != 0]
-  if (any(is.na(b[ok_terms])) || !all(ok_terms %in% rownames(V))) {
-    return(list(Q = NA_real_, U = NA_real_, df = df_m, note = "Aliased spline basis term"))
-  }
-  list(
-    Q  = sum(c_vec[ok_terms] * b[ok_terms]),
-    U  = as.numeric(t(c_vec[ok_terms]) %*% V[ok_terms, ok_terms, drop = FALSE] %*% c_vec[ok_terms]),
-    df = df_m,
-    note = ""
-  )
-}
-
-fit_rej6_one_imputation <- function(des) {
-  fit_u <- survey::svyglm(
-    CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units + NUMCAT_R,
-    design = des,
-    family = stats::gaussian()
-  )
-  ev <- eval_rcontrol_contrast(fit_u, x1 = 12, x0 = 0)
-  list(
-    Q  = as.numeric(ev$Q),
-    U  = as.numeric(ev$U),
-    df = as.numeric(survey::degf(des) - (fit_u$rank - 1))
-  )
-}
-
-start_mi_cluster(c(
-  "is_code_val", "is_skip_label", "clean_num_var", "clean_code_chr",
-  "eval_rcontrol_contrast", "fit_one_imputation", "subset_stratum_design",
-  "augment_for_rejections", "eval_spline_one_imputation", "fit_rej6_one_imputation"
-))
-
-df.imputed.rej <- mi_lapply(df.imputed.work, augment_for_rejections)
-
-df.imputed.rej.by_stratum <- setNames(
-  lapply(STRATA_LEVELS, function(st) {
-    mi_lapply(df.imputed.rej, subset_stratum_design, stratum = st)
-  }),
-  STRATA_LEVELS
-)
+df.imputed.rej <- lapply(df.imputed.work, augment_for_rejections)
 
 # ------------------------------------------------------------------------------
 # Rejected Model 1: Naive Unadjusted Linear RCONTROL Only (Omits Size & Hurdle)
@@ -2576,9 +2507,8 @@ df.imputed.rej.by_stratum <- setNames(
 # ------------------------------------------------------------------------------
 rej1_tbl <- bind_rows(lapply(STRATA_LEVELS, function(st) {
   res <- fit_idea_stratum(
-    df.imputed.rej.by_stratum[[st]], stratum = st,
-    formula_obj = CAPRATE_R_num ~ RCONTROL_num,
-    keep_fits = FALSE
+    df.imputed.rej, stratum = st,
+    formula_obj = CAPRATE_R_num ~ RCONTROL_num
   )
   res$pooled |> mutate(rejected_model = "R1_Naive_Linear_NoSize", .before = 1)
 }))
@@ -2593,10 +2523,7 @@ rej2_fml <- CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units +
   factor(OPTAX_R) + factor(SAMPSTRATA) + factor(MNGMNT) + factor(DEBT)
 
 rej2_tbl <- bind_rows(lapply(STRATA_LEVELS, function(st) {
-  res <- fit_idea_stratum(
-    df.imputed.rej.by_stratum[[st]], stratum = st,
-    formula_obj = rej2_fml, keep_fits = FALSE
-  )
+  res <- fit_idea_stratum(df.imputed.rej, stratum = st, formula_obj = rej2_fml)
   res$pooled |> mutate(rejected_model = "R2_Kitchen_Sink_Overparam", .before = 1)
 }))
 
@@ -2606,14 +2533,47 @@ rej2_tbl <- bind_rows(lapply(STRATA_LEVELS, function(st) {
 #         at 2-4) and sparse boundary knots across smaller strata.
 # ------------------------------------------------------------------------------
 eval_spline_contrast <- function(design_list, stratum, x1, x0, df_sp = 4) {
-  per_m <- mi_lapply(
-    design_list, eval_spline_one_imputation,
-    stratum = stratum, x1 = x1, x0 = x0, df_sp = df_sp
-  )
-  Q_v   <- vapply(per_m, `[[`, numeric(1), "Q")
-  U_v   <- vapply(per_m, `[[`, numeric(1), "U")
-  df_v  <- vapply(per_m, `[[`, numeric(1), "df")
-  notes <- vapply(per_m, `[[`, character(1), "note")
+  m_total <- length(design_list)
+  Q_v <- rep(NA_real_, m_total)
+  U_v <- rep(NA_real_, m_total)
+  df_v <- rep(NA_real_, m_total)
+  notes <- character(m_total)
+
+  for (m in seq_len(m_total)) {
+    des_st <- subset(design_list[[m]], as.character(NUMCAT_R) == stratum)
+    fit <- tryCatch(
+      survey::svyglm(
+        CAPRATE_R_num ~ splines::ns(RCONTROL_num, df = df_sp) + log_units,
+        design = des_st, family = stats::gaussian()
+      ),
+      error = function(e) e
+    )
+    if (inherits(fit, "error")) {
+      notes[m] <- conditionMessage(fit)
+      next
+    }
+    df_v[m] <- survey::degf(des_st) - (fit$rank - 1)
+    # Evaluate prediction contrast at median log_units
+    d_st <- des_st$variables
+    u_med <- stats::median(d_st$log_units, na.rm = TRUE)
+    nd <- data.frame(RCONTROL_num = c(x0, x1), log_units = c(u_med, u_med))
+    mm <- tryCatch(stats::model.matrix(stats::delete.response(stats::terms(fit)), nd),
+                   error = function(e) e)
+    if (inherits(mm, "error")) {
+      notes[m] <- conditionMessage(mm)
+      next
+    }
+    c_vec <- mm[2, ] - mm[1, ]
+    b <- coef(fit)
+    V <- vcov(fit)
+    ok_terms <- names(c_vec)[c_vec != 0]
+    if (any(is.na(b[ok_terms])) || !all(ok_terms %in% rownames(V))) {
+      notes[m] <- "Aliased spline basis term"
+      next
+    }
+    Q_v[m] <- sum(c_vec[ok_terms] * b[ok_terms])
+    U_v[m] <- as.numeric(t(c_vec[ok_terms]) %*% V[ok_terms, ok_terms, drop = FALSE] %*% c_vec[ok_terms])
+  }
 
   pool_scalar_br(Q_v, U_v, df_v, scale_factor = 100) |>
     mutate(
@@ -2626,10 +2586,10 @@ eval_spline_contrast <- function(design_list, stratum, x1, x0, df_sp = 4) {
 }
 
 rej3_tbl <- bind_rows(
-  eval_spline_contrast(df.imputed.rej.by_stratum[["2-4 Units"]],   "2-4 Units",   3,  0, df_sp = 4),
-  eval_spline_contrast(df.imputed.rej.by_stratum[["5-24 Units"]],  "5-24 Units",  12, 0, df_sp = 4),
-  eval_spline_contrast(df.imputed.rej.by_stratum[["25-49 Units"]], "25-49 Units", 35, 0, df_sp = 4),
-  eval_spline_contrast(df.imputed.rej.by_stratum[["50+ Units"]],   "50+ Units",   88, 0, df_sp = 4)
+  eval_spline_contrast(df.imputed.rej, "2-4 Units",   3,  0, df_sp = 4),
+  eval_spline_contrast(df.imputed.rej, "5-24 Units",  12, 0, df_sp = 4),
+  eval_spline_contrast(df.imputed.rej, "25-49 Units", 35, 0, df_sp = 4),
+  eval_spline_contrast(df.imputed.rej, "50+ Units",   88, 0, df_sp = 4)
 )
 
 # ------------------------------------------------------------------------------
@@ -2642,10 +2602,7 @@ rej4_fml <- CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units +
   debt_bin + log_capex + log_purprice + log_appval
 
 rej4_tbl <- bind_rows(lapply(STRATA_LEVELS, function(st) {
-  res <- fit_idea_stratum(
-    df.imputed.rej.by_stratum[[st]], stratum = st,
-    formula_obj = rej4_fml, keep_fits = FALSE
-  )
+  res <- fit_idea_stratum(df.imputed.rej, stratum = st, formula_obj = rej4_fml)
   res$pooled |> mutate(rejected_model = "R4_Debt_CapEx_Price_Selection", .before = 1)
 }))
 
@@ -2658,10 +2615,7 @@ rej5_fml <- CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units +
   YRNEWBLG_R + OWNENT + OPTAX_R + HOWMVAL
 
 rej5_tbl <- bind_rows(lapply(STRATA_LEVELS, function(st) {
-  res <- fit_idea_stratum(
-    df.imputed.rej.by_stratum[[st]], stratum = st,
-    formula_obj = rej5_fml, keep_fits = FALSE
-  )
+  res <- fit_idea_stratum(df.imputed.rej, stratum = st, formula_obj = rej5_fml)
   res$pooled |> mutate(rejected_model = "R5_Unscreened_Raw_Sentinels", .before = 1)
 }))
 
@@ -2670,10 +2624,21 @@ rej5_tbl <- bind_rows(lapply(STRATA_LEVELS, function(st) {
 # Reason: Violates mandatory NUMCAT_R stratification; 2-4 Unit weights (~2.71M)
 #         dominate the intercept while 50+ Unit RCONTROL counts dominate slope.
 # ------------------------------------------------------------------------------
-rej6_res <- mi_lapply(df.imputed.rej, fit_rej6_one_imputation)
-rej6_Q   <- vapply(rej6_res, `[[`, numeric(1), "Q")
-rej6_U   <- vapply(rej6_res, `[[`, numeric(1), "U")
-rej6_df  <- vapply(rej6_res, `[[`, numeric(1), "df")
+rej6_Q <- numeric(length(df.imputed.rej))
+rej6_U <- numeric(length(df.imputed.rej))
+rej6_df <- numeric(length(df.imputed.rej))
+
+for (m in seq_along(df.imputed.rej)) {
+  fit_u <- survey::svyglm(
+    CAPRATE_R_num ~ RC_POS + RCONTROL_num + log_units + NUMCAT_R,
+    design = df.imputed.rej[[m]],
+    family = stats::gaussian()
+  )
+  rej6_df[m] <- survey::degf(df.imputed.rej[[m]]) - (fit_u$rank - 1)
+  ev <- eval_rcontrol_contrast(fit_u, x1 = 12, x0 = 0)
+  rej6_Q[m] <- ev$Q
+  rej6_U[m] <- ev$U
+}
 
 rej6_tbl <- pool_scalar_br(rej6_Q, rej6_U, rej6_df, scale_factor = 100) |>
   mutate(
@@ -2683,8 +2648,6 @@ rej6_tbl <- pool_scalar_br(rej6_Q, rej6_U, rej6_df, scale_factor = 100) |>
     diagnostic_note = "Rejected: violates NUMCAT_R stratification & mixes extreme weight scales",
     .before = 1
   )
-
-stop_mi_cluster()
 
 # ------------------------------------------------------------------------------
 # Print Consolidated Rejected-Models Diagnostic Summary
