@@ -8,8 +8,11 @@ output: pdf_document
 ```{r setup, include=FALSE}
 knitr::opts_chunk$set(echo = TRUE)
 library(tidyverse)
-library(srvyr)
 library(mice)
+library(srvyr)
+library(survey)
+library(splines)
+library(qs2)
 library(grateful)
 ```
 
@@ -1579,9 +1582,6 @@ df.imputed <- lapply(rhfs.imputed.all, \(x)
 # Built strictly on top of `df.imputed` from preceding chunks (never overwritten)
 # ==============================================================================
 
-library(survey)
-library(splines)
-
 # ------------------------------------------------------------------------------
 # 1. Shared Utilities: Sentinel/Skip Auditing, Recoding, Pooling & Diagnostics
 # ------------------------------------------------------------------------------
@@ -2459,10 +2459,10 @@ saveRDS(
     diag_imp1           = diag_imp1,
     sentinel_audit_tbl  = sentinel_audit_tbl
   ),
-  file = "retained-model-results.rds"
+  file = "5 Best Multi-unit Models-Imputed results.rds"
 )
 
-saveRDS(retained_results, "retained_results.rds")
+qs_save(retained_results, "5 Best Multi-unit Models-Imputed thorough results.qs2")
 ```
 
 ```{r Rejected Multi-unit Models—Imputed}
@@ -2471,9 +2471,6 @@ saveRDS(retained_results, "retained_results.rds")
 # Runs cleanly after Chunk 1 ("5 Best Multi-unit Models—Imputed") without
 # overwriting `df.imputed`.
 # ==============================================================================
-
-library(survey)
-library(splines)
 
 if (!exists("df.imputed.work") || !exists("fit_idea_stratum") || !exists("start_mi_cluster")) {
   stop("Please run the '5 Best Multi-unit Models—Imputed' chunk first so shared helpers and df.imputed.work exist.")
