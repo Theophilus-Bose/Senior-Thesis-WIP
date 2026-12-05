@@ -1569,11 +1569,978 @@ df.imputed <- lapply(rhfs.imputed.all, \(x)
 ```
 
 ```{r 5 Best Multi-unit Models}
+# ==============================================================================
+# 5 Best Multi-unit Models (Non-Imputed `df` — 6 Competing Inferential Ideas)
+# Inserts into `{r 5 Best Multi-unit Models}` immediately after `Survey Data Setup`
+# Conventions:
+#   - Never overwrites `df`; all top-level helpers/objects use prefix `ni_`
+#   - Survey-weighted Gaussian linear regression on raw decimal `CAPRATE_R`
+#     (reported contrasts, SEs, and 95% t-CIs scaled by 100 to percentage points)
+#   - Residual df convention (matching Python SDRSurveyDesign):
+#     df_res = survey::degf(sub_design) + 1L - p  (verified > 0 before inference)
+#   - Exactly ONE RCONTROL contrast per model and supported NUMCAT_R stratum
+# ==============================================================================
 
+ni_strata_levels <- c("2-4 Units", "5-24 Units", "25-49 Units", "50+ Units")
+ni_conf_level <- 0.95
+ni_alpha <- 1 - ni_conf_level
+
+# ------------------------------------------------------------------------------
+# 1. Sentinel, Skip-Label, and Cleaning Helpers
+# ------------------------------------------------------------------------------
+
+ni_is_code <- function(x, code) {
+  ch <- trimws(as.character(x))
+  !is.na(ch) & ch %in% as.character(code)
+}
+
+ni_is_skip_label <- function(x) {
+  ch <- trimws(as.character(x))
+  !is.na(ch) & !grepl("^[+-]?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([eE][+-]?[0-9]+)?$", ch)
+}
+
+ni_clean_num <- function(x, skip_to_zero = FALSE) {
+  ch <- trimws(as.character(x))
+  is_m9 <- ni_is_code(ch, -9)
+  is_m8 <- ni_is_code(ch, -8)
+  is_sk <- ni_is_skip_label(ch)
+  out <- suppressWarnings(as.numeric(ch))
+  out[is_m9] <- NA_real_
+  if (skip_to_zero) {
+    out[is_m8 | is_sk] <- 0
+  } else {
+    out[is_m8 | is_sk] <- NA_real_
+  }
+  out
+}
+
+# Sentinel & skip audit across candidate variables inside `df`
+ni_audit_sentinels <- function(design, vars, strata = ni_strata_levels) {
+  dat <- design$variables
+  out <- list()
+  for (st in strata) {
+    sub_d <- dat[as.character(dat$NUMCAT_R) == st, , drop = FALSE]
+    for (v in vars) {
+      x <- sub_d[[v]]
+      out[[length(out) + 1L]] <- tibble(
+        NUMCAT_R = st,
+        variable = v,
+        n_total = nrow(sub_d),
+        n_minus9 = sum(ni_is_code(x, -9)),
+        n_minus8 = sum(ni_is_code(x, -8)),
+        n_skip_lbl = if (v %in% c("NUMCAT_R", "OUTCOME")) 0L else sum(ni_is_skip_label(x)),
+        n_na = sum(is.na(x))
+      )
+    }
+  }
+  bind_rows(out)
+}
+
+ni_audit_vars <- c(
+  "CAPRATE_R", "RCONTROL", "NUMUNITS_R", "NUMBLD_R", "COMMSPACE",
+  "GOVBELOW", "RSUBSIDY", "LOWINCTEN", "LOWINAREA",
+  "HOWACQ", "YRPROPACQ_R", "BED0_R", "BED1_R", "BED2_R", "BED3_R",
+  "OWNENT", "MNGMNT", "OWNOTHPROP", "DEBT", "HOWMVAL", "SENIOR"
+)
+ni_sentinel_audit <- ni_audit_sentinels(df, ni_audit_vars)
+print(ni_sentinel_audit, n = 40)
+
+# ------------------------------------------------------------------------------
+# 2. Build Derived Non-Imputed Analysis Survey Design (Never Overwrites `df`)
+# ------------------------------------------------------------------------------
+# Questionnaire-based skip & missingness rules applied to a derived copy:
+# - CAPRATE_R: -9 (Not Reported) and -8 (Not Applicable; 100% MRKTVAL_R == -9) -> NA
+# - RCONTROL: -9 -> NA; supplied counts retained unchanged (incl. 18 cases > NUMUNITS_R)
+# - GOVBELOW, RSUBSIDY, LOWINCTEN, LOWINAREA: -9/-8/single-unit skip -> NA;
+#   coded 1 = Yes, 2/3 = No/DK -> binary indicators (treating 3 = Don't know as NA
+#   to avoid misclassifying unknown program participation as 0)
+# - HOWACQ (1=Purchased, 2=Built, 3=Inherited/gifted) & YRPROPACQ_R (-8 when built):
+#   combined into `ni_acq_profile` so built-by-owner structural skips are preserved
+#   as their own valid category rather than dropped!
+# - BED0_R..BED3_R: clean -9/-8 to NA; compute share of studio + 1BR units when sum > 0
+# - OWNENT: collapse to Institutional/Corp/LLC/LP/REIT/Nonprofit vs Individual/Joint
+# - MNGMNT: collapse to Professional/Management Co vs Owner/Other
+# - DEBT: 1 = Has mortgage/debt, 2 = No debt; -9 -> NA
+# - HOWMVAL: collapse 1-3 (Appraisal/Tax/Broker/Market-based) vs 4-8 (Owner/Other est.)
+
+ni_derive_design <- function(base_design) {
+  d <- base_design$variables
+
+  cap_clean <- ni_clean_num(d$CAPRATE_R, skip_to_zero = FALSE)
+  rc_clean  <- ni_clean_num(d$RCONTROL,  skip_to_zero = FALSE)
+  units_num <- ni_clean_num(d$NUMUNITS_R, skip_to_zero = FALSE)
+
+  # Subsidized housing / affordable program flags (1 = Yes, 2 = No; -9/-8/3 -> NA)
+  yn_strict <- function(x) {
+    ch <- trimws(as.character(x))
+    case_when(ch == "1" ~ 1, ch == "2" ~ 0, TRUE ~ NA_real_)
+  }
+  gb <- yn_strict(d$GOVBELOW)
+  rs <- yn_strict(d$RSUBSIDY)
+  lt <- yn_strict(d$LOWINCTEN)
+  la <- yn_strict(d$LOWINAREA)
+
+  gov_subsidy_any <- case_when(
+    gb == 1 | rs == 1 ~ 1,
+    gb == 0 & rs == 0 ~ 0,
+    TRUE ~ NA_real_
+  )
+  low_inc_overlay <- case_when(
+    lt == 1 | la == 1 ~ 1,
+    lt == 0 & la == 0 ~ 0,
+    TRUE ~ NA_real_
+  )
+
+  # Physical structure & acquisition vintage preserving YRPROPACQ_R == -8 skip
+  howacq_ch <- trimws(as.character(d$HOWACQ))
+  yr_acq_num <- ni_clean_num(d$YRPROPACQ_R, skip_to_zero = FALSE)
+  # YRPROPACQ_R codes 1-6 = earlier acquisitions through ~2014; 7-11 = more recent
+  acq_profile <- case_when(
+    howacq_ch == "2" ~ "Built_by_owner",
+    howacq_ch %in% c("1", "3") & !is.na(yr_acq_num) & yr_acq_num >= 7 ~ "Acquired_recent",
+    howacq_ch %in% c("1", "3") & !is.na(yr_acq_num) & yr_acq_num < 7  ~ "Acquired_earlier",
+    howacq_ch %in% c("1", "3") & ni_is_code(d$YRPROPACQ_R, -8)         ~ "Built_by_owner",
+    TRUE ~ NA_character_
+  )
+
+  b0 <- ni_clean_num(d$BED0_R, skip_to_zero = FALSE)
+  b1 <- ni_clean_num(d$BED1_R, skip_to_zero = FALSE)
+  b2 <- ni_clean_num(d$BED2_R, skip_to_zero = FALSE)
+  b3 <- ni_clean_num(d$BED3_R, skip_to_zero = FALSE)
+  btot <- b0 + b1 + b2 + b3
+  pct_small_br <- ifelse(!is.na(btot) & btot > 0, (b0 + b1) / btot, NA_real_)
+
+  multi_bld <- case_when(
+    trimws(as.character(d$NUMBLD_R)) == "1" ~ 0,
+    trimws(as.character(d$NUMBLD_R)) %in% c("2", "3", "4", "5", "6", "7") ~ 1,
+    TRUE ~ NA_real_
+  )
+  has_commspace <- yn_strict(d$COMMSPACE)
+
+  # Governance & ownership
+  own_ch <- trimws(as.character(d$OWNENT))
+  # OWNENT: 1=Individual investor, 2=Joint/family; 3-10=LP/LLC/LLP/Corp/REIT/Trust/Nonprofit/Other entity
+  own_entity_inst <- case_when(
+    own_ch %in% c("1", "2") ~ 0,
+    own_ch %in% c("3", "4", "5", "6", "7", "8", "9", "10") ~ 1,
+    TRUE ~ NA_real_
+  )
+  mng_ch <- trimws(as.character(d$MNGMNT))
+  # MNGMNT: 1=Property management company / professional agent; 2-4=Owner/on-site/other
+  prof_mgmt <- case_when(
+    mng_ch == "1" ~ 1,
+    mng_ch %in% c("2", "3", "4") ~ 0,
+    TRUE ~ NA_real_
+  )
+  own_oth_prop <- yn_strict(d$OWNOTHPROP)
+
+  # Capital structure & valuation source
+  has_debt <- yn_strict(d$DEBT)
+  howmval_ch <- trimws(as.character(d$HOWMVAL))
+  # HOWMVAL: 1-3 = Formal appraisal / tax assessment / broker-CMA; 4-8 = Owner/formula/other
+  val_formal <- case_when(
+    howmval_ch %in% c("1", "2", "3") ~ 1,
+    howmval_ch %in% c("4", "5", "6", "7", "8") ~ 0,
+    TRUE ~ NA_real_
+  )
+  is_senior <- yn_strict(d$SENIOR)
+
+  base_design |>
+    mutate(
+      ni_caprate       = cap_clean,
+      ni_rcontrol      = rc_clean,
+      ni_rc_pos        = ifelse(is.na(rc_clean), NA_real_, as.numeric(rc_clean > 0)),
+      ni_rc_cnt_pos    = ifelse(is.na(rc_clean), NA_real_, ifelse(rc_clean > 0, rc_clean, 0)),
+      ni_log_units     = ifelse(!is.na(units_num) & units_num > 0, log(units_num), NA_real_),
+      ni_usable_both   = !is.na(cap_clean) & !is.na(rc_clean),
+      ni_gov_subsidy   = gov_subsidy_any,
+      ni_low_inc       = low_inc_overlay,
+      ni_multi_bld     = multi_bld,
+      ni_commspace     = has_commspace,
+      ni_acq_profile   = factor(acq_profile, levels = c("Acquired_earlier", "Acquired_recent", "Built_by_owner")),
+      ni_acq_recent    = ifelse(is.na(acq_profile), NA_real_, as.numeric(acq_profile == "Acquired_recent")),
+      ni_pct_small_br  = pct_small_br,
+      ni_own_inst      = own_entity_inst,
+      ni_prof_mgmt     = prof_mgmt,
+      ni_own_oth_prop  = own_oth_prop,
+      ni_has_debt      = has_debt,
+      ni_val_formal    = val_formal,
+      ni_senior        = is_senior
+    )
+}
+
+ni_df_work <- ni_derive_design(df)
+
+# ------------------------------------------------------------------------------
+# 3. Usable-vs-Missing Selection Audit Within Each NUMCAT_R Stratum
+# ------------------------------------------------------------------------------
+# Compares properties with usable (CAPRATE_R & RCONTROL) vs properties missing
+# either value on variables widely observed in both groups.
+
+ni_compare_selection <- function(design, entered_var = "ni_usable_both", label = "Baseline Usable Both") {
+  out <- list()
+  for (st in ni_strata_levels) {
+    sub_des <- design |> filter(as.character(NUMCAT_R) == st)
+    d <- sub_des$variables
+    in_flag <- as.logical(d[[entered_var]])
+    in_flag[is.na(in_flag)] <- FALSE
+
+    w_mean <- function(var, mask) {
+      x <- d[[var]][mask]
+      w <- weights(sub_des, type = "sampling")[mask]
+      ok <- !is.na(x) & !is.na(w)
+      if (!any(ok) || sum(w[ok]) == 0) return(NA_real_)
+      sum(x[ok] * w[ok]) / sum(w[ok])
+    }
+
+    out[[length(out) + 1L]] <- tibble(
+      Comparison = label,
+      NUMCAT_R = st,
+      n_included = sum(in_flag),
+      n_excluded = sum(!in_flag),
+      pct_included = round(100 * mean(in_flag), 1),
+      mean_units_in  = round(w_mean("NUMUNITS_R", in_flag), 1),
+      mean_units_ex  = round(w_mean("NUMUNITS_R", !in_flag), 1),
+      pct_inst_in    = round(100 * w_mean("ni_own_inst", in_flag), 1),
+      pct_inst_ex    = round(100 * w_mean("ni_own_inst", !in_flag), 1),
+      pct_pmgmt_in   = round(100 * w_mean("ni_prof_mgmt", in_flag), 1),
+      pct_pmgmt_ex   = round(100 * w_mean("ni_prof_mgmt", !in_flag), 1),
+      pct_debt_in    = round(100 * w_mean("ni_has_debt", in_flag), 1),
+      pct_debt_ex    = round(100 * w_mean("ni_has_debt", !in_flag), 1),
+      pct_sub_in     = round(100 * w_mean("ni_gov_subsidy", in_flag), 1),
+      pct_sub_ex     = round(100 * w_mean("ni_gov_subsidy", !in_flag), 1),
+      pct_rcpos_in   = round(100 * w_mean("ni_rc_pos", in_flag), 1),
+      pct_rcpos_ex   = round(100 * w_mean("ni_rc_pos", !in_flag), 1)
+    )
+  }
+  bind_rows(out)
+}
+
+ni_selection_baseline <- ni_compare_selection(ni_df_work, "ni_usable_both", "Usable CAPRATE_R & RCONTROL vs Missing Either")
+print(ni_selection_baseline, width = Inf)
+
+# ------------------------------------------------------------------------------
+# 4. Stratum-Specific Single RCONTROL Contrasts & Overlap Support Helpers
+# ------------------------------------------------------------------------------
+# Exactly ONE contrast per model and supported NUMCAT_R stratum:
+# - Ideas 1-5 (Full Multi-Unit Population): zero-to-positive comparison at the
+#   stratum median positive RCONTROL count (3, 12, 31, 83 vs 0).
+# - Idea 6 (Positive-RCONTROL Subpopulation): positive-to-positive comparison
+#   at the stratum positive IQR endpoints (e.g., 18 vs 8 in 5-24 Units; 175 vs 50
+#   in 50+ Units), flagging small strata as unsupported if overlap/df fails.
+
+ni_primary_contrasts <- list(
+  "2-4 Units"   = list(label = "RCONTROL 3 vs 0",   x1 = 3,  x0 = 0, band1 = c(1, 4),    band0 = c(0, 0)),
+  "5-24 Units"  = list(label = "RCONTROL 12 vs 0",  x1 = 12, x0 = 0, band1 = c(1, 24),   band0 = c(0, 0)),
+  "25-49 Units" = list(label = "RCONTROL 31 vs 0",  x1 = 31, x0 = 0, band1 = c(1, 49),   band0 = c(0, 0)),
+  "50+ Units"   = list(label = "RCONTROL 83 vs 0",  x1 = 83, x0 = 0, band1 = c(1, Inf),  band0 = c(0, 0))
+)
+
+ni_positive_contrasts <- list(
+  "2-4 Units"   = list(label = "RCONTROL 3 vs 2 (pos-only)",   x1 = 3,   x0 = 2,  band1 = c(3, 4),     band0 = c(1, 2)),
+  "5-24 Units"  = list(label = "RCONTROL 18 vs 8 (pos-only)",  x1 = 18,  x0 = 8,  band1 = c(13, 24),   band0 = c(1, 12)),
+  "25-49 Units" = list(label = "RCONTROL 39 vs 28 (pos-only)", x1 = 39,  x0 = 28, band1 = c(32, 49),   band0 = c(1, 31)),
+  "50+ Units"   = list(label = "RCONTROL 175 vs 50 (pos-only)", x1 = 175, x0 = 50, band1 = c(100, Inf), band0 = c(1, 99))
+)
+
+ni_check_overlap <- function(fitted_df, contrast_spec) {
+  rc <- fitted_df$ni_rcontrol
+  u  <- fitted_df$NUMUNITS_R
+  m0 <- !is.na(rc) & rc >= contrast_spec$band0[1] & rc <= contrast_spec$band0[2]
+  m1 <- !is.na(rc) & rc >= contrast_spec$band1[1] & rc <= contrast_spec$band1[2]
+
+  if (sum(m0) == 0L || sum(m1) == 0L) {
+    return(tibble(
+      n_side0 = sum(m0), n_side1 = sum(m1),
+      overlap_lo = NA_real_, overlap_hi = NA_real_,
+      n_side0_in_overlap = 0L, n_side1_in_overlap = 0L,
+      band0_desc = paste0("[", contrast_spec$band0[1], ", ", contrast_spec$band0[2], "]"),
+      band1_desc = paste0("[", contrast_spec$band1[1], ", ", contrast_spec$band1[2], "]")
+    ))
+  }
+  lo <- max(min(u[m0], na.rm = TRUE), min(u[m1], na.rm = TRUE))
+  hi <- min(max(u[m0], na.rm = TRUE), max(u[m1], na.rm = TRUE))
+  has_ov <- lo <= hi
+
+  tibble(
+    n_side0 = sum(m0),
+    n_side1 = sum(m1),
+    overlap_lo = if (has_ov) lo else NA_real_,
+    overlap_hi = if (has_ov) hi else NA_real_,
+    n_side0_in_overlap = if (has_ov) sum(m0 & u >= lo & u <= hi) else 0L,
+    n_side1_in_overlap = if (has_ov) sum(m1 & u >= lo & u <= hi) else 0L,
+    band0_desc = paste0("[", contrast_spec$band0[1], ", ", contrast_spec$band0[2], "]"),
+    band1_desc = paste0("[", contrast_spec$band1[1], ", ", contrast_spec$band1[2], "]")
+  )
+}
+
+# Generalized weighted contrast evaluator: handles hurdle+count, splines, and interactions.
+# When an interaction with a moderator exists, averages the linear predictor difference
+# across the stratum's survey-weighted fitted sample distribution (AME contrast).
+ni_eval_contrast <- function(fit, fitted_df, fitted_weights, x1, x0, df_res,
+                             mode = c("hurdle_count", "positive_only")) {
+  mode <- match.arg(mode)
+  tt <- delete.response(terms(fit))
+  coef_vec <- coef(fit)
+  vc_mat <- vcov(fit)
+
+  make_newdata <- function(xval) {
+    nd <- fitted_df
+    nd$ni_rcontrol <- xval
+    if (mode == "hurdle_count") {
+      nd$ni_rc_pos <- as.numeric(xval > 0)
+      nd$ni_rc_cnt_pos <- ifelse(xval > 0, xval, 0)
+    }
+    nd
+  }
+
+  X1 <- model.matrix(tt, data = make_newdata(x1), xlev = fit$xlevels)
+  X0 <- model.matrix(tt, data = make_newdata(x0), xlev = fit$xlevels)
+  w_norm <- fitted_weights / sum(fitted_weights)
+  L <- as.numeric(crossprod(w_norm, X1 - X0))
+  names(L) <- colnames(X1)
+
+  # Estimability check: any active (non-zero) L entry must have finite coefficient & vcov
+  active <- abs(L) > 1e-12
+  if (!any(active) || any(is.na(coef_vec[active])) || df_res <= 0) {
+    return(list(
+      estimable = FALSE, reason = if (df_res <= 0) "df_res <= 0" else "Non-estimable / aliased contrast",
+      est_pp = NA_real_, se_pp = NA_real_, ci_lo_pp = NA_real_, ci_hi_pp = NA_real_,
+      t_stat = NA_real_, p_val = NA_real_
+    ))
+  }
+  idx <- which(active)
+  L_sub <- L[idx]
+  b_sub <- coef_vec[idx]
+  V_sub <- vc_mat[idx, idx, drop = FALSE]
+  if (any(!is.finite(V_sub))) {
+    return(list(
+      estimable = FALSE, reason = "Non-finite replicate vcov",
+      est_pp = NA_real_, se_pp = NA_real_, ci_lo_pp = NA_real_, ci_hi_pp = NA_real_,
+      t_stat = NA_real_, p_val = NA_real_
+    ))
+  }
+
+  est <- sum(L_sub * b_sub)
+  var_est <- as.numeric(t(L_sub) %*% V_sub %*% L_sub)
+  if (!is.finite(var_est) || var_est < 0) {
+    return(list(
+      estimable = FALSE, reason = "Invalid contrast variance",
+      est_pp = NA_real_, se_pp = NA_real_, ci_lo_pp = NA_real_, ci_hi_pp = NA_real_,
+      t_stat = NA_real_, p_val = NA_real_
+    ))
+  }
+  se <- sqrt(var_est)
+  t_crit <- qt(1 - ni_alpha / 2, df = df_res)
+  t_stat <- est / se
+  p_val <- 2 * pt(-abs(t_stat), df = df_res)
+
+  list(
+    estimable = TRUE, reason = "OK",
+    est_pp = 100 * est,
+    se_pp = 100 * se,
+    ci_lo_pp = 100 * (est - t_crit * se),
+    ci_hi_pp = 100 * (est + t_crit * se),
+    t_stat = t_stat,
+    p_val = p_val
+  )
+}
+
+# Weighted VIF & residual diagnostics helper
+ni_diagnostics <- function(fit, fitted_df, fitted_weights) {
+  X <- model.matrix(fit)
+  y <- fitted_df$ni_caprate
+  yhat <- as.numeric(fitted(fit))
+  res <- y - yhat
+  w <- fitted_weights
+  rss_w <- sum(w * res^2)
+  tss_w <- sum(w * (y - sum(w * y) / sum(w))^2)
+  r2_w <- 1 - rss_w / tss_w
+
+  # Design-weighted hat values & Cook's distance proxy for influence screening
+  Xw <- X * sqrt(w)
+  qr_obj <- qr(Xw)
+  Q <- qr.Q(qr_obj)
+  h <- rowSums(Q^2)
+  p <- ncol(X)
+  n <- nrow(X)
+  mse_w <- rss_w / max(n - p, 1)
+  r_std <- (sqrt(w) * res) / sqrt(pmax(mse_w * (1 - h), 1e-12))
+  cooks_d <- (r_std^2 / p) * (h / pmax(1 - h, 1e-12))
+
+  # Weighted VIF across non-intercept predictors
+  max_vif <- NA_real_
+  if (p > 2) {
+    X_no_int <- X[, colnames(X) != "(Intercept)", drop = FALSE]
+    vifs <- numeric(ncol(X_no_int))
+    for (j in seq_len(ncol(X_no_int))) {
+      fit_j <- lm.wfit(x = cbind(1, X_no_int[, -j, drop = FALSE]), y = X_no_int[, j], w = w)
+      rj2 <- 1 - sum(w * fit_j$residuals^2) / sum(w * (X_no_int[, j] - weighted.mean(X_no_int[, j], w))^2)
+      vifs[j] <- if (is.finite(rj2) && rj2 < 0.999999) 1 / (1 - rj2) else Inf
+    }
+    max_vif <- max(vifs, na.rm = TRUE)
+  }
+
+  # Simple Breusch-Pagan-style heteroskedasticity check: corr(fitted, |w-resid|)
+  bp_cor <- suppressWarnings(cor(yhat, abs(res)))
+
+  list(
+    r2_w = r2_w,
+    max_vif = max_vif,
+    bp_abs_res_cor = bp_cor,
+    max_hat = max(h, na.rm = TRUE),
+    max_abs_rstd = max(abs(r_std), na.rm = TRUE),
+    max_cooks_d = max(cooks_d, na.rm = TRUE),
+    r_std = r_std,
+    cooks_d = cooks_d
+  )
+}
+
+# ------------------------------------------------------------------------------
+# 5. Specifications for the 6 Competing, Defensible Ideas
+# ------------------------------------------------------------------------------
+# Every idea respects tight degf in 2-4 Units (degf=10) & 25-49 Units (degf=10)
+# by using documented parsimonious encodings where needed without changing the
+# substantive inferential question.
+
+ni_ideas <- list(
+  list(
+    id = "Idea_1",
+    name = "Scale-Adjusted Hurdle-Count Baseline",
+    mode = "hurdle_count",
+    positive_only = FALSE,
+    moderator_note = "None",
+    formulas = list(
+      "2-4 Units"   = ni_caprate ~ ni_rc_pos + ni_rc_cnt_pos + ni_log_units,
+      "5-24 Units"  = ni_caprate ~ ni_rc_pos + ni_rc_cnt_pos + ni_log_units,
+      "25-49 Units" = ni_caprate ~ ni_rc_pos + ni_rc_cnt_pos + ni_log_units,
+      "50+ Units"   = ni_caprate ~ ni_rc_pos + ni_rc_cnt_pos + ni_log_units
+    ),
+    simplification_note = "Identical 4-parameter specification across all 4 strata."
+  ),
+  list(
+    id = "Idea_2",
+    name = "Subsidized-Housing & Mission-Overlay Confounding",
+    mode = "hurdle_count",
+    positive_only = FALSE,
+    moderator_note = "None",
+    formulas = list(
+      "2-4 Units"   = ni_caprate ~ ni_rc_pos + ni_rc_cnt_pos + ni_log_units + ni_gov_subsidy,
+      "5-24 Units"  = ni_caprate ~ ni_rc_pos + ni_rc_cnt_pos + ni_log_units + ni_gov_subsidy + ni_low_inc,
+      "25-49 Units" = ni_caprate ~ ni_rc_pos + ni_rc_cnt_pos + ni_log_units + ni_gov_subsidy,
+      "50+ Units"   = ni_caprate ~ ni_rc_pos + ni_rc_cnt_pos + ni_log_units + ni_gov_subsidy + ni_low_inc + ni_senior
+    ),
+    simplification_note = "2-4 & 25-49 Units use primary subsidy indicator alone (5 params) to preserve degf buffer; 50+ adds low-income overlay & senior housing."
+  ),
+  list(
+    id = "Idea_3",
+    name = "Physical Asset Stock, Vintage & Unit-Mix Confounding",
+    mode = "hurdle_count",
+    positive_only = FALSE,
+    moderator_note = "None",
+    formulas = list(
+      "2-4 Units"   = ni_caprate ~ ni_rc_pos + ni_rc_cnt_pos + ni_log_units + ni_acq_recent + ni_pct_small_br,
+      "5-24 Units"  = ni_caprate ~ ni_rc_pos + ni_rc_cnt_pos + ni_log_units + ni_acq_profile + ni_multi_bld + ni_commspace + ni_pct_small_br,
+      "25-49 Units" = ni_caprate ~ ni_rc_pos + ni_rc_cnt_pos + ni_log_units + ni_acq_recent + ni_commspace + ni_pct_small_br,
+      "50+ Units"   = ni_caprate ~ ni_rc_pos + ni_rc_cnt_pos + ni_log_units + ni_acq_profile + ni_multi_bld + ni_commspace + ni_pct_small_br
+    ),
+    simplification_note = "2-4 & 25-49 Units collapse 3-level acquisition profile to binary recent-acquisition indicator (and omit multi-building flag) to keep p <= 7 under degf=10."
+  ),
+  list(
+    id = "Idea_4",
+    name = "Ownership Governance & Professionalization Confounding",
+    mode = "hurdle_count",
+    positive_only = FALSE,
+    moderator_note = "None",
+    formulas = list(
+      "2-4 Units"   = ni_caprate ~ ni_rc_pos + ni_rc_cnt_pos + ni_log_units + ni_own_inst + ni_prof_mgmt,
+      "5-24 Units"  = ni_caprate ~ ni_rc_pos + ni_rc_cnt_pos + ni_log_units + ni_own_inst + ni_prof_mgmt + ni_own_oth_prop,
+      "25-49 Units" = ni_caprate ~ ni_rc_pos + ni_rc_cnt_pos + ni_log_units + ni_own_inst + ni_prof_mgmt,
+      "50+ Units"   = ni_caprate ~ ni_rc_pos + ni_rc_cnt_pos + ni_log_units + ni_own_inst + ni_prof_mgmt + ni_own_oth_prop
+    ),
+    simplification_note = "2-4 & 25-49 Units omit portfolio indicator `ni_own_oth_prop` (6 params) to preserve residual df under degf=10."
+  ),
+  list(
+    id = "Idea_5",
+    name = "Capital Structure & Valuation-Basis Moderation",
+    mode = "hurdle_count",
+    positive_only = FALSE,
+    moderator_note = "Survey-weighted average marginal contrast across stratum observed `ni_has_debt` distribution",
+    formulas = list(
+      "2-4 Units"   = ni_caprate ~ ni_rc_pos * ni_has_debt + ni_rc_cnt_pos + ni_log_units + ni_val_formal,
+      "5-24 Units"  = ni_caprate ~ (ni_rc_pos + ni_rc_cnt_pos) * ni_has_debt + ni_log_units + ni_val_formal,
+      "25-49 Units" = ni_caprate ~ ni_rc_pos * ni_has_debt + ni_rc_cnt_pos + ni_log_units + ni_val_formal,
+      "50+ Units"   = ni_caprate ~ (ni_rc_pos + ni_rc_cnt_pos) * ni_has_debt + ni_log_units + ni_val_formal
+    ),
+    simplification_note = "2-4 & 25-49 Units interact debt with the rent-control hurdle indicator only (7 params); 5-24 & 50+ interact debt with both hurdle and count."
+  ),
+  list(
+    id = "Idea_6",
+    name = "Intensive-Margin Dose-Response Among Regulated Properties (RCONTROL > 0)",
+    mode = "positive_only",
+    positive_only = TRUE,
+    moderator_note = "Restricted to RCONTROL > 0 properties; evaluates positive-vs-positive count shift",
+    formulas = list(
+      "2-4 Units"   = ni_caprate ~ ni_rcontrol + ni_log_units,
+      "5-24 Units"  = ni_caprate ~ ni_rcontrol + ni_log_units + ni_gov_subsidy,
+      "25-49 Units" = ni_caprate ~ ni_rcontrol + ni_log_units + ni_gov_subsidy,
+      "50+ Units"   = ni_caprate ~ splines::ns(ni_rcontrol, df = 2) + ni_log_units + ni_gov_subsidy
+    ),
+    simplification_note = "Uses 2-df natural spline for RCONTROL in 50+ Units (n=105) and linear count in smaller strata; strata with <10 overlapping cases per band or df_res <= 0 are flagged unsupported."
+  )
+)
+
+# ------------------------------------------------------------------------------
+# 6. Core Fitter with Model-Specific Outlier/Influence Audit (Before & After)
+# ------------------------------------------------------------------------------
+# Explicit model-specific outlier exclusion rule:
+# Exclude a property ONLY if it is either:
+#   (a) an extreme valuation-bottomcode / ratio artifact (CAPRATE_R > 1.00, i.e., >100% cap rate), OR
+#   (b) jointly high-residual AND high-influence (|r_std| > 3.5 AND Cook's D > 4 / n).
+# Every model reports the EXACT SAME contrast before and after exclusion.
+
+ni_fit_one <- function(design, idea, stratum) {
+  fml <- idea$formulas[[stratum]]
+  c_spec <- if (idea$positive_only) ni_positive_contrasts[[stratum]] else ni_primary_contrasts[[stratum]]
+  vars_needed <- unique(c(all.vars(fml), "CONTROLPUF", "NUMUNITS_R", "ni_rcontrol", "ni_caprate"))
+
+  # Domain filter for stratum (and RCONTROL > 0 for Idea 6)
+  sub_stratum <- design |> filter(as.character(NUMCAT_R) == stratum)
+  n_stratum_total <- nrow(sub_stratum$variables)
+  if (idea$positive_only) {
+    sub_stratum <- sub_stratum |> filter(!is.na(ni_rcontrol) & ni_rcontrol > 0)
+  }
+  n_target_domain <- nrow(sub_stratum$variables)
+
+  # Identify complete-case rows on all model variables
+  d_sub <- sub_stratum$variables
+  cc_mask <- complete.cases(d_sub[, intersect(vars_needed, names(d_sub)), drop = FALSE])
+  cc_ids <- d_sub$CONTROLPUF[cc_mask]
+
+  if (length(cc_ids) < 15L) {
+    return(list(
+      summary = tibble(
+        Idea = idea$id, Idea_Name = idea$name, NUMCAT_R = stratum,
+        Stage = "Full_Complete_Case", Status = "Unsupported (n < 15)",
+        Contrast = c_spec$label, n_stratum = n_stratum_total, n_fit = length(cc_ids),
+        n_excluded = n_target_domain - length(cc_ids), p = NA_integer_,
+        degf_des = NA_integer_, df_res = NA_integer_,
+        est_pp = NA_real_, se_pp = NA_real_, ci_lo_pp = NA_real_, ci_hi_pp = NA_real_,
+        p_val = NA_real_, r2_w = NA_real_, max_vif = NA_real_, bp_cor = NA_real_
+      ),
+      overlap = tibble(),
+      outliers = tibble(),
+      ids = cc_ids
+    ))
+  }
+
+  fit_on_ids <- function(keep_ids, stage_label) {
+    des_fit <- sub_stratum |> filter(CONTROLPUF %in% keep_ids)
+    # Drop unused factor levels inside the stratum fit copy safely
+    for (v in names(des_fit$variables)) {
+      if (is.factor(des_fit$variables[[v]])) {
+        des_fit$variables[[v]] <- droplevels(des_fit$variables[[v]])
+      }
+    }
+    degf_val <- survey::degf(des_fit)
+    fit <- tryCatch(
+      suppressWarnings(survey::svyglm(fml, design = des_fit, family = gaussian())),
+      error = function(e) NULL
+    )
+    if (is.null(fit)) {
+      return(list(fit = NULL, row = tibble(
+        Idea = idea$id, Idea_Name = idea$name, NUMCAT_R = stratum,
+        Stage = stage_label, Status = "Fit error / rank deficient",
+        Contrast = c_spec$label, n_stratum = n_stratum_total, n_fit = length(keep_ids),
+        n_excluded = n_target_domain - length(keep_ids), p = NA_integer_,
+        degf_des = degf_val, df_res = NA_integer_,
+        est_pp = NA_real_, se_pp = NA_real_, ci_lo_pp = NA_real_, ci_hi_pp = NA_real_,
+        p_val = NA_real_, r2_w = NA_real_, max_vif = NA_real_, bp_cor = NA_real_
+      ), overlap = tibble(), diag = NULL, df_fit = des_fit$variables))
+    }
+
+    p_cols <- ncol(model.matrix(fit))
+    df_res <- as.integer(degf_val + 1L - p_cols)
+    df_fit <- des_fit$variables
+    w_fit  <- weights(des_fit, type = "sampling")
+
+    ov <- ni_check_overlap(df_fit, c_spec) |>
+      mutate(Idea = idea$id, NUMCAT_R = stratum, Stage = stage_label, .before = 1)
+    diag <- ni_diagnostics(fit, df_fit, w_fit)
+
+    # Support gate for Idea 6 (requires >= 10 fitted properties per side in overlap)
+    low_support <- idea$positive_only && (ov$n_side0_in_overlap < 10L || ov$n_side1_in_overlap < 10L)
+
+    ctr <- ni_eval_contrast(fit, df_fit, w_fit, c_spec$x1, c_spec$x0, df_res, mode = idea$mode)
+    status_str <- if (low_support) {
+      "Unsupported (sparse positive-band overlap <10/side)"
+    } else if (!ctr$estimable) {
+      paste0("Unsupported (", ctr$reason, ")")
+    } else {
+      "Supported"
+    }
+
+    row <- tibble(
+      Idea = idea$id, Idea_Name = idea$name, NUMCAT_R = stratum,
+      Stage = stage_label, Status = status_str,
+      Contrast = c_spec$label,
+      n_stratum = n_stratum_total,
+      n_fit = nrow(df_fit),
+      n_excluded = n_target_domain - nrow(df_fit),
+      p = p_cols,
+      degf_des = degf_val,
+      df_res = df_res,
+      est_pp = if (status_str == "Supported") round(ctr$est_pp, 3) else NA_real_,
+      se_pp = if (status_str == "Supported") round(ctr$se_pp, 3) else NA_real_,
+      ci_lo_pp = if (status_str == "Supported") round(ctr$ci_lo_pp, 3) else NA_real_,
+      ci_hi_pp = if (status_str == "Supported") round(ctr$ci_hi_pp, 3) else NA_real_,
+      p_val = if (status_str == "Supported") round(ctr$p_val, 4) else NA_real_,
+      r2_w = round(diag$r2_w, 4),
+      max_vif = round(diag$max_vif, 2),
+      bp_cor = round(diag$bp_abs_res_cor, 3)
+    )
+    list(fit = fit, row = row, overlap = ov, diag = diag, df_fit = df_fit)
+  }
+
+  # Stage 1: Full complete-case fit
+  res_pre <- fit_on_ids(cc_ids, "Before_Outlier_Exclusion")
+
+  # Stage 2: Identify model-specific extreme outliers / influential observations
+  out_log <- tibble()
+  res_post <- NULL
+  if (!is.null(res_pre$fit) && !is.null(res_pre$diag)) {
+    n_cur <- nrow(res_pre$df_fit)
+    flag_cap <- res_pre$df_fit$ni_caprate > 1.00
+    flag_inf <- abs(res_pre$diag$r_std) > 3.5 & res_pre$diag$cooks_d > (4 / n_cur)
+    flag_any <- flag_cap | flag_inf
+
+    if (any(flag_any, na.rm = TRUE)) {
+      out_log <- tibble(
+        Idea = idea$id,
+        NUMCAT_R = stratum,
+        CONTROLPUF = res_pre$df_fit$CONTROLPUF[flag_any],
+        CAPRATE_R = round(res_pre$df_fit$ni_caprate[flag_any], 4),
+        RCONTROL = res_pre$df_fit$ni_rcontrol[flag_any],
+        NUMUNITS_R = res_pre$df_fit$NUMUNITS_R[flag_any],
+        r_std = round(res_pre$diag$r_std[flag_any], 2),
+        cooks_d = round(res_pre$diag$cooks_d[flag_any], 4),
+        rule_triggered = case_when(
+          flag_cap[flag_any] & flag_inf[flag_any] ~ "CAPRATE>1.00 & High_Influence",
+          flag_cap[flag_any] ~ "CAPRATE>1.00 (Right-Tail/Bottomcode)",
+          TRUE ~ "|r_std|>3.5 & CooksD>4/n"
+        )
+      )
+      keep_post <- setdiff(cc_ids, out_log$CONTROLPUF)
+      res_post <- fit_on_ids(keep_post, "After_Outlier_Exclusion")
+    }
+  }
+
+  sum_tbl <- bind_rows(res_pre$row, if (!is.null(res_post)) res_post$row)
+  ov_tbl  <- bind_rows(res_pre$overlap, if (!is.null(res_post)) res_post$overlap)
+  list(summary = sum_tbl, overlap = ov_tbl, outliers = out_log, ids = cc_ids)
+}
+
+# Run all 6 ideas across all 4 NUMCAT_R strata
+ni_all_runs <- list()
+for (idea in ni_ideas) {
+  for (st in ni_strata_levels) {
+    ni_all_runs[[paste(idea$id, st, sep = "__")]] <- ni_fit_one(ni_df_work, idea, st)
+  }
+}
+
+ni_best_summary_tbl <- bind_rows(lapply(ni_all_runs, `[[`, "summary"))
+ni_best_overlap_tbl <- bind_rows(lapply(ni_all_runs, `[[`, "overlap"))
+ni_best_outlier_tbl <- bind_rows(lapply(ni_all_runs, `[[`, "outliers"))
+
+cat("\n=== 5 BEST MULTI-UNIT MODELS (NON-IMPUTED): CONTRASTS & DIAGNOSTICS ===\n")
+print(ni_best_summary_tbl, n = 100, width = Inf)
+
+cat("\n=== NUMUNITS_R OVERLAP & RCONTROL BAND SUPPORT ===\n")
+print(ni_best_overlap_tbl, n = 100, width = Inf)
+
+cat("\n=== MODEL-SPECIFIC OUTLIER / INFLUENTIAL EXCLUSION AUDIT ===\n")
+print(ni_best_outlier_tbl, n = 100, width = Inf)
+
+# Repeat usable-vs-entered comparison if any retained model drops >10% of usable-both rows
+ni_model_attrition_checks <- list()
+for (idea in ni_ideas[1:5]) {
+  for (st in ni_strata_levels) {
+    ids_used <- ni_all_runs[[paste(idea$id, st, sep = "__")]]$ids
+    d_st <- ni_df_work$variables[as.character(ni_df_work$variables$NUMCAT_R) == st, , drop = FALSE]
+    n_both <- sum(d_st$ni_usable_both)
+    if (length(ids_used) < 0.90 * n_both) {
+      tmp_des <- ni_df_work |> mutate(ni_tmp_in = CONTROLPUF %in% ids_used)
+      ni_model_attrition_checks[[length(ni_model_attrition_checks) + 1L]] <-
+        ni_compare_selection(tmp_des, "ni_tmp_in", paste(idea$id, st, "(>10% drop)")) |>
+        filter(NUMCAT_R == st)
+    }
+  }
+}
+if (length(ni_model_attrition_checks) > 0L) {
+  ni_attrition_audit_tbl <- bind_rows(ni_model_attrition_checks)
+  cat("\n=== SELECTION REPEAT CHECK FOR MODELS WITH >10% COVARIATE ATTRITION ===\n")
+  print(ni_attrition_audit_tbl, width = Inf)
+}
+
+# ------------------------------------------------------------------------------
+# 7. Same-CONTROLPUF Control-Shift Comparisons (Assessing Confounding Shifts)
+# ------------------------------------------------------------------------------
+# Fits both baseline and expanded formulas on the EXACT same eligible CONTROLPUF
+# IDs within each NUMCAT_R stratum and compares the exact same RCONTROL contrast.
+
+ni_compare_control_shift <- function(design, base_fml, exp_fml, label_pair,
+                                     exclude_cap_gt1 = TRUE) {
+  out <- list()
+  for (st in ni_strata_levels) {
+    c_spec <- ni_primary_contrasts[[st]]
+    sub_des <- design |> filter(as.character(NUMCAT_R) == st)
+    if (exclude_cap_gt1) {
+      sub_des <- sub_des |> filter(!is.na(ni_caprate) & ni_caprate <= 1.00)
+    }
+    vars_both <- unique(c(all.vars(base_fml), all.vars(exp_fml), "CONTROLPUF", "NUMUNITS_R", "ni_rcontrol"))
+    d_sub <- sub_des$variables
+    common_ids <- d_sub$CONTROLPUF[complete.cases(d_sub[, intersect(vars_both, names(d_sub)), drop = FALSE])]
+
+    des_common <- sub_des |> filter(CONTROLPUF %in% common_ids)
+    for (v in names(des_common$variables)) {
+      if (is.factor(des_common$variables[[v]])) {
+        des_common$variables[[v]] <- droplevels(des_common$variables[[v]])
+      }
+    }
+    degf_c <- survey::degf(des_common)
+    w_c <- weights(des_common, type = "sampling")
+
+    fit_b <- tryCatch(suppressWarnings(survey::svyglm(base_fml, design = des_common, family = gaussian())), error = function(e) NULL)
+    fit_e <- tryCatch(suppressWarnings(survey::svyglm(exp_fml,  design = des_common, family = gaussian())), error = function(e) NULL)
+    if (is.null(fit_b) || is.null(fit_e)) next
+
+    df_b <- as.integer(degf_c + 1L - ncol(model.matrix(fit_b)))
+    df_e <- as.integer(degf_c + 1L - ncol(model.matrix(fit_e)))
+    cb <- ni_eval_contrast(fit_b, des_common$variables, w_c, c_spec$x1, c_spec$x0, df_b, "hurdle_count")
+    ce <- ni_eval_contrast(fit_e, des_common$variables, w_c, c_spec$x1, c_spec$x0, df_e, "hurdle_count")
+
+    out[[length(out) + 1L]] <- tibble(
+      Comparison = label_pair,
+      NUMCAT_R = st,
+      Contrast = c_spec$label,
+      n_common_ids = length(common_ids),
+      base_est_pp = round(cb$est_pp, 3),
+      base_ci = sprintf("[%.2f, %.2f]", cb$ci_lo_pp, cb$ci_hi_pp),
+      exp_est_pp = round(ce$est_pp, 3),
+      exp_ci = sprintf("[%.2f, %.2f]", ce$ci_lo_pp, ce$ci_hi_pp),
+      shift_pp = round(ce$est_pp - cb$est_pp, 3)
+    )
+  }
+  bind_rows(out)
+}
+
+ni_control_shifts <- bind_rows(
+  ni_compare_control_shift(
+    ni_df_work,
+    ni_caprate ~ ni_rc_pos + ni_rc_cnt_pos + ni_log_units,
+    ni_caprate ~ ni_rc_pos + ni_rc_cnt_pos + ni_log_units + ni_gov_subsidy,
+    "Idea1 -> +GovSubsidy (Idea2)"
+  ),
+  ni_compare_control_shift(
+    ni_df_work,
+    ni_caprate ~ ni_rc_pos + ni_rc_cnt_pos + ni_log_units,
+    ni_caprate ~ ni_rc_pos + ni_rc_cnt_pos + ni_log_units + ni_acq_recent + ni_pct_small_br,
+    "Idea1 -> +StockVintage (Idea3 core)"
+  ),
+  ni_compare_control_shift(
+    ni_df_work,
+    ni_caprate ~ ni_rc_pos + ni_rc_cnt_pos + ni_log_units,
+    ni_caprate ~ ni_rc_pos + ni_rc_cnt_pos + ni_log_units + ni_own_inst + ni_prof_mgmt,
+    "Idea1 -> +Governance (Idea4 core)"
+  )
+)
+
+cat("\n=== SAME-CONTROLPUF CONTROL-SHIFT COMPARISONS (CAPRATE <= 1.00) ===\n")
+print(ni_control_shifts, n = 50, width = Inf)
 ```
 
 ```{r Rejected Multi-unit Models}
+# ==============================================================================
+# Rejected Multi-unit Models (Non-Imputed `df` — Reproducible Audit)
+# Inserts into `{r Rejected Multi-unit Models}` immediately after
+# `{r 5 Best Multi-unit Models}`. Uses `df` and `ni_` helpers without modifying `df`.
+# ==============================================================================
 
+# Augment derived copy with additional variables needed only to demonstrate
+# why specific rejected specifications fail (mediators, forbidden components,
+# high-missingness controls, and uncleaned raw columns).
+ni_df_rej <- ni_df_work |>
+  mutate(
+    ni_rej_vac_rate = {
+      va <- ni_clean_num(TRENVA_R, skip_to_zero = FALSE)
+      oc <- ni_clean_num(TRENOC_R, skip_to_zero = FALSE)
+      tot <- va + oc
+      ifelse(!is.na(tot) & tot > 0, va / tot, NA_real_)
+    },
+    ni_rej_has_concss = case_when(
+      trimws(as.character(CONCSS)) %in% c("1", "2", "3") ~ 1,
+      trimws(as.character(CONCSS)) == "4" ~ 0,
+      TRUE ~ NA_real_
+    ),
+    ni_rej_log_capex = {
+      cx <- ni_clean_num(CAPEX_R, skip_to_zero = FALSE)
+      ifelse(!is.na(cx) & cx >= 0, log1p(cx), NA_real_)
+    },
+    ni_rej_log_mrktval = {
+      mv <- ni_clean_num(MRKTVAL_R, skip_to_zero = FALSE)
+      ifelse(!is.na(mv) & mv > 0, log(mv), NA_real_)
+    },
+    ni_rej_log_opex = {
+      ox <- ni_clean_num(OPEX_R, skip_to_zero = FALSE)
+      ifelse(!is.na(ox) & ox >= 0, log1p(ox), NA_real_)
+    },
+    ni_rej_optax_clean = factor(ifelse(ni_is_code(OPTAX_R, -9), NA_character_, as.character(OPTAX_R))),
+    ni_rej_iparking_clean = factor(ifelse(ni_is_code(IPARKING, -9), NA_character_, as.character(IPARKING))),
+    ni_rej_raw_caprate = as.numeric(as.character(CAPRATE_R)),
+    ni_rej_raw_rcontrol = as.numeric(as.character(RCONTROL))
+  )
+
+ni_run_rejected <- function(design, rej_id, rej_name, fml, contrast_mode = "linear_rc",
+                            use_raw_rc = FALSE, reason_rejected = "") {
+  out <- list()
+  for (st in ni_strata_levels) {
+    c_spec <- ni_primary_contrasts[[st]]
+    sub_des <- design |> filter(as.character(NUMCAT_R) == st)
+    vars_need <- unique(c(all.vars(fml), "CONTROLPUF", "NUMUNITS_R", "ni_rcontrol"))
+    d_sub <- sub_des$variables
+    cc_ids <- d_sub$CONTROLPUF[complete.cases(d_sub[, intersect(vars_need, names(d_sub)), drop = FALSE])]
+
+    des_fit <- sub_des |> filter(CONTROLPUF %in% cc_ids)
+    for (v in names(des_fit$variables)) {
+      if (is.factor(des_fit$variables[[v]])) {
+        des_fit$variables[[v]] <- droplevels(des_fit$variables[[v]])
+      }
+    }
+    degf_val <- survey::degf(des_fit)
+    fit <- tryCatch(
+      suppressWarnings(survey::svyglm(fml, design = des_fit, family = gaussian())),
+      error = function(e) NULL
+    )
+    if (is.null(fit)) {
+      out[[length(out) + 1L]] <- tibble(
+        Rej_ID = rej_id, Name = rej_name, NUMCAT_R = st,
+        n_fit = length(cc_ids), p = NA_integer_, degf_des = degf_val, df_res = NA_integer_,
+        Contrast = c_spec$label, est_pp = NA_real_, ci_lo_pp = NA_real_, ci_hi_pp = NA_real_,
+        Status = "Failed to fit / rank deficient", Rejection_Reason = reason_rejected
+      )
+      next
+    }
+
+    p_cols <- ncol(model.matrix(fit))
+    df_res <- as.integer(degf_val + 1L - p_cols)
+    w_fit <- weights(des_fit, type = "sampling")
+
+    if (df_res <= 0L) {
+      out[[length(out) + 1L]] <- tibble(
+        Rej_ID = rej_id, Name = rej_name, NUMCAT_R = st,
+        n_fit = nrow(des_fit$variables), p = p_cols, degf_des = degf_val, df_res = df_res,
+        Contrast = c_spec$label, est_pp = NA_real_, ci_lo_pp = NA_real_, ci_hi_pp = NA_real_,
+        Status = "Inestimable (df_res <= 0)", Rejection_Reason = reason_rejected
+      )
+      next
+    }
+
+    # Evaluate contrast on the rejected model's RCONTROL encoding
+    if (contrast_mode == "hurdle_count") {
+      ctr <- ni_eval_contrast(fit, des_fit$variables, w_fit, c_spec$x1, c_spec$x0, df_res, "hurdle_count")
+    } else {
+      rc_term <- if (use_raw_rc) "ni_rej_raw_rcontrol" else "ni_rcontrol"
+      b <- coef(fit)[rc_term]
+      se <- sqrt(vcov(fit)[rc_term, rc_term])
+      t_crit <- qt(1 - ni_alpha / 2, df = df_res)
+      dx <- c_spec$x1 - c_spec$x0
+      ctr <- list(
+        estimable = is.finite(b) && is.finite(se),
+        est_pp = 100 * b * dx,
+        ci_lo_pp = 100 * (b * dx - t_crit * se * abs(dx)),
+        ci_hi_pp = 100 * (b * dx + t_crit * se * abs(dx))
+      )
+    }
+
+    out[[length(out) + 1L]] <- tibble(
+      Rej_ID = rej_id, Name = rej_name, NUMCAT_R = st,
+      n_fit = nrow(des_fit$variables), p = p_cols, degf_des = degf_val, df_res = df_res,
+      Contrast = c_spec$label,
+      est_pp = if (ctr$estimable) round(ctr$est_pp, 3) else NA_real_,
+      ci_lo_pp = if (ctr$estimable) round(ctr$ci_lo_pp, 3) else NA_real_,
+      ci_hi_pp = if (ctr$estimable) round(ctr$ci_hi_pp, 3) else NA_real_,
+      Status = if (ctr$estimable) "Estimated (Rejected)" else "Non-estimable",
+      Rejection_Reason = reason_rejected
+    )
+  }
+  bind_rows(out)
+}
+
+# Rej 1: Naive single-slope linear RCONTROL (conflates extensive 0->pos jump with marginal count)
+ni_rej1_tbl <- ni_run_rejected(
+  ni_df_rej, "Rej_1", "Naive Linear RCONTROL (No Hurdle)",
+  ni_caprate ~ ni_rcontrol + ni_log_units,
+  contrast_mode = "linear_rc",
+  reason_rejected = "Forces 0->positive jump and marginal count slope onto one line; extreme 50+ counts pull slope."
+)
+
+# Rej 2: Uncleaned sentinel codes (-8/-9 left as raw numbers)
+ni_rej2_tbl <- ni_run_rejected(
+  ni_df_rej, "Rej_2", "Uncleaned Sentinel Codes (-8/-9 Included)",
+  ni_rej_raw_caprate ~ ni_rej_raw_rcontrol + ni_log_units,
+  contrast_mode = "linear_rc", use_raw_rc = TRUE,
+  reason_rejected = "Treats -8/-9 nonresponse codes as -800%/-900% cap rates and negative unit counts."
+)
+
+# Rej 3: Forbidden financial/valuation component leakage (MRKTVAL_R & OPEX_R)
+ni_rej3_tbl <- ni_run_rejected(
+  ni_df_rej, "Rej_3", "Valuation & OPEX Component Leakage",
+  ni_caprate ~ ni_rc_pos + ni_rc_cnt_pos + ni_log_units + ni_rej_log_mrktval + ni_rej_log_opex,
+  contrast_mode = "hurdle_count",
+  reason_rejected = "Includes MRKTVAL_R and OPEX_R (direct CAPRATE_R components), creating mathematical endogeneity/collider bias."
+)
+
+# Rej 4: Post-treatment operational mediator over-adjustment (vacancy, concessions, capex)
+ni_rej4_tbl <- ni_run_rejected(
+  ni_df_rej, "Rej_4", "Operational Mediator Over-Adjustment",
+  ni_caprate ~ ni_rc_pos + ni_rc_cnt_pos + ni_log_units + ni_rej_vac_rate + ni_rej_has_concss + ni_rej_log_capex,
+  contrast_mode = "hurdle_count",
+  reason_rejected = "Conditions on downstream operational channels (vacancy, concessions, capex) through which rent control operates."
+)
+
+# Rej 5: Overparameterized saturated controls with high-missingness factors (exhausts degf=10)
+ni_rej5_tbl <- ni_run_rejected(
+  ni_df_rej, "Rej_5", "Overparameterized Saturated Kitchen-Sink",
+  ni_caprate ~ ni_rc_pos + ni_rc_cnt_pos + ni_log_units + OWNENT + HOWMVAL +
+    ni_rej_optax_clean + ni_rej_iparking_clean + ni_acq_profile,
+  contrast_mode = "hurdle_count",
+  reason_rejected = "Exhausts finite replicate df (df_res <= 0 in 2-4 & 25-49 Units) and drops >35% of cases via IPARKING/OPTAX_R -9 codes."
+)
+
+# Rej 6: Unscreened quadratic RCONTROL in 50+ Units sensitive to right-tail extremes
+ni_rej6_tbl <- ni_run_rejected(
+  ni_df_rej, "Rej_6", "Unscreened Global Polynomial RCONTROL",
+  ni_caprate ~ ni_rc_pos + poly(ni_rc_cnt_pos, 2, raw = TRUE) + ni_log_units,
+  contrast_mode = "hurdle_count",
+  reason_rejected = "Raw quadratic on extreme RCONTROL tail (up to 742 units) plus 821% CAPRATE_R outliers causes severe leverage & collinearity."
+)
+
+ni_rejected_summary_tbl <- bind_rows(
+  ni_rej1_tbl, ni_rej2_tbl, ni_rej3_tbl, ni_rej4_tbl, ni_rej5_tbl, ni_rej6_tbl
+)
+
+cat("\n=== REJECTED MULTI-UNIT MODELS (NON-IMPUTED): REPRODUCIBLE AUDIT ===\n")
+print(ni_rejected_summary_tbl, n = 100, width = Inf)
+
+# Same-CONTROLPUF mediator-shift check (Idea 1 vs Rej 4)
+ni_rej4_mediator_shift <- ni_compare_control_shift(
+  ni_df_rej,
+  ni_caprate ~ ni_rc_pos + ni_rc_cnt_pos + ni_log_units,
+  ni_caprate ~ ni_rc_pos + ni_rc_cnt_pos + ni_log_units + ni_rej_vac_rate + ni_rej_has_concss + ni_rej_log_capex,
+  "Idea1 -> +OperationalMediators (Rej4)"
+)
+cat("\n=== SAME-CONTROLPUF MEDIATOR SHIFT AUDIT (IDEA 1 vs REJ 4) ===\n")
+print(ni_rej4_mediator_shift, width = Inf)
 ```
 
 ```{r 5 Best Multi-unit Models—Imputed}
@@ -2459,10 +3426,10 @@ saveRDS(
     diag_imp1           = diag_imp1,
     sentinel_audit_tbl  = sentinel_audit_tbl
   ),
-  file = "5 Best Multi-unit Models-Imputed results.rds"
+  file = "5 Best Imputed Multi-unit Models results.rds"
 )
 
-qs_save(retained_results, "5 Best Multi-unit Models-Imputed thorough results.qs2")
+qs_save(retained_results, "5 Best Imputed Multi-unit Models - thorough results.qs2")
 ```
 
 ```{r Rejected Multi-unit Models—Imputed}
@@ -2768,6 +3735,8 @@ rej6_tbl <- pool_scalar_br(rej6_Q, rej6_U, rej6_df, scale_factor = 100) |>
 rejected_models_summary <- bind_rows(rej1_tbl, rej2_tbl, rej3_tbl, rej4_tbl, rej5_tbl, rej6_tbl)
 cat("\n=== REJECTED MODELS DIAGNOSTIC SUMMARY (ALL 50 IMPUTATIONS) ===\n")
 print(rejected_models_summary, n = Inf)
+
+saveRDS(rejected_models_summary, "Rejected Imputed Models Results.rds")
 ```
 
 ```{r Citations, include = FALSE}
